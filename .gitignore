@@ -1,16 +1,52 @@
-# Data — never commit patient data
+# ═══════════════════════════════════════════════════════════════════════════
+# This repo ships ONLY what a participating site needs to run the per-site
+# pipeline (steps 01 -> 02 -> 04 -> 05) and hand back its upload folder.
+# Coordinating-site scripts (07-14), orchestrators, and scratch work stay local.
+#
+# code/ is a WHITELIST: everything is ignored unless un-ignored below. When a
+# per-site script gains a new local import, add the file here or remote sites
+# will clone a repo that cannot run.
+# ═══════════════════════════════════════════════════════════════════════════
+
+# ── Data — never commit patient data ──
 Data/
 *.parquet
 *.feather
 
-# Generated outputs — share only via output/final/ after privacy review
+# ── Generated outputs ──
 output/
 logs/
+cross_site_variation/
+cross-site output/
 
-# Local config (copy config/config.example.py to config/config.py)
+# ── Local config (copy config/config.example.py to config/config.py) ──
 config.py
 
-# Python
+# ── code/: whitelist ──
+code/*
+# per-site pipeline steps
+!code/01_clif_extract.py
+!code/01b_mimic_extract.py
+!code/02_site_summary.py
+!code/04_epi_analysis.py
+!code/05_site_variation_analysis.py
+# shared modules the steps above import
+!code/analysis_variants.py
+!code/year_window.py
+!code/pipeline_log.py
+!code/model_diagnostics.py
+!code/glmm_cloglog.py
+!code/fit_glmer.R
+# script documentation
+!code/README.md
+
+# ── Coordinating-site-only and superseded material ──
+archive/
+docs/
+tests/
+scratchpad/
+
+# ── Python ──
 __pycache__/
 *.py[cod]
 *.egg-info/
@@ -18,20 +54,25 @@ __pycache__/
 dist/
 build/
 *.egg
+.pytest_cache/
 
-# Virtual environments
+# ── Virtual environments ──
 .venv/
 venv/
 env/
 
-# OS
+# ── Notebooks ──
+.ipynb_checkpoints/
+*.ipynb
+
+# ── OS ──
 .DS_Store
 Thumbs.db
 
-# Box sync artifacts
+# ── Box sync artifacts ──
 2/
 
-# Editors
+# ── Editors ──
 .vscode/
 .idea/
 *.swp

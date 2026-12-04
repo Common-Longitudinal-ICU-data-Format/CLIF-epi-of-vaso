@@ -249,8 +249,6 @@ Threshold/rule-optimality outputs (`<cohort>/threshold/`, `global_rules_<cohort>
 │   ├── config.example.py        # Copy to config/config.py and fill in site paths
 │   ├── config.py                # Site-specific config (gitignored)
 │   └── README.md
-├── docs/                        # Documentation
-│   └── clif_extract.md
 ├── output/                      # Generated outputs (gitignored)
 ├── pyproject.toml               # Dependencies and project metadata
 └── uv.lock                      # Pinned, reproducible dependency versions
