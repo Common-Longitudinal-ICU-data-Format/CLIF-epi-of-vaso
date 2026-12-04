@@ -37,6 +37,18 @@ SOFA_THRESHOLD = 2.0      # Retained for compatibility; NOT an inclusion criteri
 LACTATE_THRESHOLD = 2.0   # Min lactate (mmol/L); Sepsis-3 requires >, Rhee >=
 MAP_THRESHOLD = 65.0      # MAP threshold (mmHg) for vasopressor indication
 
+# --- Main-analysis year window -------------------------------------------------
+# Calendar years (year of the NE start, t=0) that enter the MAIN analysis. The extract
+# scripts (01 / 01b) still read and keep EVERY year available; the restriction is applied
+# downstream by code/year_window.py, which 02 / 04 / 05 / 08 / 13 all call. That is what
+# lets 10_supplement_year_trends.py plot the full record (vasopressin use, NEE in the hour
+# before initiation, and time to initiation, by year) as a secular-trend supplement while
+# the main results cover only this window.
+#
+# Set either bound to None for an open end; set both to None to use all years.
+ANALYSIS_YEAR_MIN = 2019
+ANALYSIS_YEAR_MAX = 2025
+
 # Medication categories — must match your site's CLIF med_category values exactly
 STEROID_CATEGORIES = [
     "hydrocortisone", "dexamethasone", "methylprednisolone",

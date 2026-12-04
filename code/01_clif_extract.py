@@ -48,6 +48,10 @@ import pandas as pd
 import numpy as np
 from pathlib import Path
 
+if str(Path(__file__).parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).parent))
+import pipeline_log as plog              # noqa: E402  (needs the path insert above)
+
 try:
     from clifpy import ClifOrchestrator
     from clifpy.utils.sofa import REQUIRED_SOFA_CATEGORIES_BY_TABLE, DEVICE_RANK_DICT
@@ -340,10 +344,11 @@ def identify_sepsis3_cohort(
 
     initial_lac = (
         lac_win.sort_values("lab_result_dttm")
-        .groupby("hospitalization_id")["lab_value_numeric"]
+        .groupby("hospitalization_id")[["lab_value_numeric", "lab_result_dttm"]]
         .first()
         .reset_index()
-        .rename(columns={"lab_value_numeric": "initial_lactate"})
+        .rename(columns={"lab_value_numeric": "initial_lactate",
+                         "lab_result_dttm": "initial_lactate_dttm"})
     )
 
     elevated_ids = set(lac_win.loc[lac_win["lab_value_numeric"] > LACTATE_THRESHOLD, "hospitalization_id"])
@@ -675,7 +680,9 @@ def get_any_location_times(clif_dir: Path) -> pd.DataFrame:
     return first
 
 
-_LOC_T0_OPTIONAL_COLS = ["location_type", "hospital_id", "hospital_type"]
+# location_name is the individual unit (e.g. two MICU pods charted as 9N and 9S); it is
+# kept alongside location_type so unit-level variation can be examined within a type.
+_LOC_T0_OPTIONAL_COLS = ["location_name", "location_type", "hospital_id", "hospital_type"]
 
 
 def get_location_at_t0(clif_dir: Path, cohort: pd.DataFrame) -> pd.DataFrame:
@@ -1239,23 +1246,23 @@ def build_cohort(clif_dir: Path, co: ClifOrchestrator) -> tuple:
     filter_rhee        = []
     filter_rhee_clifpy = []
 
-    print("\nStep 0: Total hospitalizations in CLIF site...")
+    plog.checkpoint("Step 0: total hospitalizations in CLIF site")
     hosp_all = pd.read_parquet(clif_dir / "clif_hospitalization.parquet")[["hospitalization_id"]]
     n_total = len(hosp_all)
     for fl in [filter_s3, filter_rhee, filter_rhee_clifpy]:
         fl.append({"step": "Total hospitalizations in CLIF site", "n_hospitalizations": n_total})
     print(f"  {n_total:,} total hospitalizations")
 
-    print(f"\nStep 1: All NE starts (≥{MIN_NE_RECORDS} records, t=0 anchor)...")
+    plog.checkpoint(f"Step 1: all NE starts (>={MIN_NE_RECORDS} records, t=0 anchor)")
     ne_df = get_all_ne_starts(clif_dir)
     for fl in [filter_s3, filter_rhee, filter_rhee_clifpy]:
         fl.append({"step": f"NE started (>={MIN_NE_RECORDS} records)", "n_hospitalizations": len(ne_df)})
     print(f"  {len(ne_df):,} patients with NE")
 
-    print("\nStep 2: Mortality/discharge info...")
+    plog.checkpoint("Step 2: mortality / discharge info")
     mortality = get_mortality(clif_dir)
 
-    print(f"\nStep 3a: Sepsis-3 (CMS), NE start within ±{NE_WINDOW_HOURS} h of presumed infection...")
+    plog.checkpoint(f"Step 3a: Sepsis-3 (CMS), NE start within +/-{NE_WINDOW_HOURS} h of presumed infection")
     print("         [abx + blood culture within 24 h of each other + lactate > 2 mmol/L]")
     sepsis3_df, s3_steps = identify_sepsis3_cohort(clif_dir, ne_df, window_hours=NE_WINDOW_HOURS)
     filter_s3.extend(s3_steps)
@@ -1265,7 +1272,7 @@ def build_cohort(clif_dir: Path, co: ClifOrchestrator) -> tuple:
         print(f"    {_s['step']}: {_s['n_hospitalizations']:,}")
     print(f"  {n_s3_final:,} meet Sepsis-3 (CMS) criteria")
 
-    print(f"\nStep 3b: Rhee/CDC ASE (hand-coded), blood culture within ±{NE_WINDOW_HOURS} h of NE start...")
+    plog.checkpoint(f"Step 3b: Rhee/CDC ASE (hand-coded), blood culture within +/-{NE_WINDOW_HOURS} h of NE start")
     print("         [blood culture + ≥4 consecutive antibiotic days + lactate >= 2 mmol/L]")
     rhee_df, rhee_steps = identify_rhee_cohort(
         clif_dir, ne_df, mortality, window_hours=NE_WINDOW_HOURS
@@ -1281,7 +1288,7 @@ def build_cohort(clif_dir: Path, co: ClifOrchestrator) -> tuple:
         print(f"    {_s['step']}: {_s['n_hospitalizations']:,}")
     print(f"  {len(rhee_df):,} meet Rhee/CDC ASE blood-culture + abx criteria")
 
-    print(f"\nStep 3c: Rhee/CDC ASE (clifpy compute_ase), ±{NE_WINDOW_HOURS} h NE window...")
+    plog.checkpoint(f"Step 3c: Rhee/CDC ASE (clifpy compute_ase), +/-{NE_WINDOW_HOURS} h NE window")
     print("         [blood culture + QAD + organ dysfunction incl. lactate >= 2; RIT applied]")
     print("         [ASE episodes restricted to those with NE start within the window]")
     rhee_clifpy_df, clifpy_steps = identify_rhee_clifpy_cohort(
@@ -1300,10 +1307,10 @@ def build_cohort(clif_dir: Path, co: ClifOrchestrator) -> tuple:
     ne_union = ne_df[ne_df["hospitalization_id"].isin(union_ids)].copy()
     print(f"\n  Union: {len(ne_union):,} unique patients in any cohort")
 
-    print("\nStep 4: ICU times...")
+    plog.checkpoint("Step 4: ICU times")
     icu = get_icu_times(clif_dir)
 
-    print("\nStep 5: Assembling cohort DataFrames with trajectory bounds...")
+    plog.checkpoint("Step 5: assembling cohort DataFrames with trajectory bounds")
     sepsis3_df = sepsis3_df.copy()
     sepsis3_df["infection_dttm"] = sepsis3_df["presumed_infection_dttm"]
     rhee_df = rhee_df.copy()
@@ -1314,17 +1321,19 @@ def build_cohort(clif_dir: Path, co: ClifOrchestrator) -> tuple:
     cohort_rhee        = _assemble_cohort_df(rhee_df,       ne_union, icu, mortality)
     cohort_rhee_clifpy = _assemble_cohort_df(rhee_clifpy_df, ne_union, icu, mortality)
 
-    print("\nStep 6: SOFA at NE start (union cohort via clifpy)...")
+    plog.checkpoint("Step 6: SOFA at NE start (union cohort via clifpy)")
     sofa_df = compute_sofa_at_ne_start(ne_union, co)
     sofa_map = sofa_df.set_index("hospitalization_id")["sepsis_onset_sofa"]
     cohort_s3["sepsis_onset_sofa"]          = cohort_s3["stay_id"].map(sofa_map)
     cohort_rhee["sepsis_onset_sofa"]        = cohort_rhee["stay_id"].map(sofa_map)
     cohort_rhee_clifpy["sepsis_onset_sofa"] = cohort_rhee_clifpy["stay_id"].map(sofa_map)
 
-    print("\nStep 7: Initial lactate within ±24 h of NE start...")
+    plog.checkpoint("Step 7: initial lactate within +/-24 h of NE start")
     # Sepsis-3: initial_lactate already embedded in identify_sepsis3_cohort output
     lac_s3_map = sepsis3_df.set_index("hospitalization_id")["initial_lactate"]
     cohort_s3["initial_lactate"] = cohort_s3["stay_id"].map(lac_s3_map)
+    _lac_t_s3 = sepsis3_df.set_index("hospitalization_id")["initial_lactate_dttm"]
+    cohort_s3["initial_lactate_dttm"] = cohort_s3["stay_id"].map(_lac_t_s3)
 
     # Shared lactate computation for Rhee and Rhee-clifpy
     labs = pd.read_parquet(clif_dir / "clif_labs.parquet")
@@ -1346,10 +1355,11 @@ def build_cohort(clif_dir: Path, co: ClifOrchestrator) -> tuple:
             lac_win["lab_value_numeric"].notna()
         ]
         return (lac_win.sort_values("lab_result_dttm")
-                .groupby("hospitalization_id")["lab_value_numeric"]
+                .groupby("hospitalization_id")[["lab_value_numeric", "lab_result_dttm"]]
                 .first()
                 .reset_index()
                 .rename(columns={"lab_value_numeric": "initial_lactate",
+                                 "lab_result_dttm": "initial_lactate_dttm",
                                  "hospitalization_id": "stay_id"}))
 
     # Rhee (hand-coded): apply lactate >= LACTATE_THRESHOLD filter
@@ -1370,7 +1380,26 @@ def build_cohort(clif_dir: Path, co: ClifOrchestrator) -> tuple:
     cohort_rhee_clifpy = cohort_rhee_clifpy.merge(clifpy_lac, on="stay_id", how="left")
     print(f"  Rhee-clifpy: {len(cohort_rhee_clifpy):,} (lactate criterion applied by compute_ase)")
 
-    print("\nStep 8: Demographics, weight, vasopressin pre-trajectory, location, CCI, "
+    # Hours from the first qualifying lactate to NE start, as a non-circular marker of how long
+    # shock physiology preceded the pressor. The cohort's own shock onset is DEFINED as NE start
+    # (see identify_sepsis3_cohort), so "time from shock onset to NE" is identically zero and
+    # cannot be reported; elevated lactate is the other Sepsis-3 septic-shock criterion and its
+    # timestamp is independent of the pressor. Positive = lactate drawn before NE started.
+    #
+    # Bounded by construction: the qualifying lactate must fall within +/-24 h of NE start (of the
+    # infection anchor for Sepsis-3, itself within +/-24 h of NE), so this is a FLOOR on how long
+    # shock preceded NE, not the true duration. A patient whose lactate rose three days earlier is
+    # recorded at the window edge.
+    for _c in (cohort_s3, cohort_rhee, cohort_rhee_clifpy):
+        if "initial_lactate_dttm" in _c.columns:
+            _lac = to_naive_utc(pd.to_datetime(_c["initial_lactate_dttm"], utc=True, errors="coerce"))
+            _ne0 = to_naive_utc(pd.to_datetime(_c["first_norepi_time"], utc=True, errors="coerce"))
+            _c["lactate_to_ne_hours"] = (_ne0 - _lac).dt.total_seconds() / 3600
+        else:
+            _c["initial_lactate_dttm"] = pd.NaT
+            _c["lactate_to_ne_hours"] = np.nan
+
+    plog.checkpoint("Step 8: demographics, weight, vasopressin pre-trajectory, location, CCI, "
           "CVC, comorbidities...")
     all_stay_ids = (set(cohort_s3["stay_id"]) |
                     set(cohort_rhee["stay_id"]) |
@@ -1424,7 +1453,7 @@ def build_cohort(clif_dir: Path, co: ClifOrchestrator) -> tuple:
             _fcvc.notna() & _fne.notna() & (_fcvc < _fne)
         ).astype(int)
 
-    print("\nStep 9: Vasopressin before trajectory start (logging only, exclusion disabled)...")
+    plog.checkpoint("Step 9: vasopressin before trajectory start (logging only, exclusion disabled)")
     for fl, cohort in [(filter_s3, cohort_s3),
                        (filter_rhee, cohort_rhee),
                        (filter_rhee_clifpy, cohort_rhee_clifpy)]:
@@ -1439,7 +1468,7 @@ def build_cohort(clif_dir: Path, co: ClifOrchestrator) -> tuple:
     # cohort_rhee = cohort_rhee[cohort_rhee["vaso_before_traj"] == 0].copy()
     # cohort_rhee_clifpy = cohort_rhee_clifpy[cohort_rhee_clifpy["vaso_before_traj"] == 0].copy()
 
-    print("\nStep 10: Location at t=0 (ADT row active at NE start)...")
+    plog.checkpoint("Step 10: location at t=0 (ADT row active at NE start)")
     union_for_loc = (pd.concat([
         cohort_s3[["stay_id", "first_norepi_time"]],
         cohort_rhee[["stay_id", "first_norepi_time"]],
@@ -1453,7 +1482,7 @@ def build_cohort(clif_dir: Path, co: ClifOrchestrator) -> tuple:
     cohort_rhee        = cohort_rhee.merge(loc_t0,        on="stay_id", how="left")
     cohort_rhee_clifpy = cohort_rhee_clifpy.merge(loc_t0, on="stay_id", how="left")
 
-    print("\nStep 11: Excluding patients in OR/procedural areas at NE start...")
+    plog.checkpoint("Step 11: excluding patients in OR / procedural areas at NE start")
     _OR_CATS = frozenset({"or", "procedure_room", "procedural", "pacu", "operating_room"})
     for _lbl, _fl, _c in [("Sepsis-3",    filter_s3,          cohort_s3),
                            ("Rhee",        filter_rhee,        cohort_rhee),
@@ -1481,7 +1510,7 @@ def build_cohort(clif_dir: Path, co: ClifOrchestrator) -> tuple:
           f"Rhee final: {len(cohort_rhee):,} | "
           f"Rhee-clifpy final: {len(cohort_rhee_clifpy):,}")
 
-    print("\nStep 11b: Location at trajectory end (death / ICU discharge / 120-h cap)...")
+    plog.checkpoint("Step 11b: location at trajectory end (death / ICU discharge / 120-h cap)")
     union_for_loc_end = (pd.concat([
         cohort_s3[["stay_id", "trajectory_end"]],
         cohort_rhee[["stay_id", "trajectory_end"]],
@@ -1571,7 +1600,30 @@ def add_vaso_dose(grid: pd.DataFrame, meds: pd.DataFrame) -> pd.DataFrame:
     return grid
 
 
+# Plausibility window for a charted mean arterial pressure, in mmHg. Values outside it are
+# charting artifacts, not low or high blood pressures: 0 is an arterial line being zeroed or
+# a disconnected cuff, and three-digit values above this are transducer spikes. The window is
+# deliberately wide -- it is meant to catch impossible values, not to winsorize real shock --
+# and is applied before the hourly mean and the hourly minimum are taken (see add_mbp).
+_MAP_PLAUSIBLE = (10.0, 250.0)
+
+
 def add_mbp(grid: pd.DataFrame, clif_dir: Path) -> pd.DataFrame:
+    """Hourly MAP: the hour's MEAN (`mbp`), its WORST (lowest) value (`mbp_min`),
+    and how many measurements the hour contained (`mbp_n`).
+
+    A mean smooths over the hour; the decision to add a second vasopressor is made against
+    the pressure the clinician actually saw, which is the lowest one. `mbp_n` is carried so
+    a reader can tell the two apart: in an hour with a single measurement `mbp_min == mbp`
+    by construction, and the "worst" reading means nothing there.
+
+    Both statistics are computed over the SAME plausibility-filtered records
+    (_MAP_PLAUSIBLE). A mean absorbs an artifact; a minimum is defined by it -- an arterial
+    line being zeroed charts a MAP of 0, and without the filter that artifact becomes the
+    hour's "worst MAP" at every site that charts it. Filtering only the minimum would make
+    the two statistics describe different record sets, so the filter applies to both; the
+    number of records dropped is printed so each site can check it against its own charting.
+    """
     vitals = pd.read_parquet(clif_dir / "clif_vitals.parquet")
     mbp = vitals[vitals["vital_category"] == "map"][
         ["hospitalization_id", "recorded_dttm", "vital_value"]
@@ -1579,13 +1631,22 @@ def add_mbp(grid: pd.DataFrame, clif_dir: Path) -> pd.DataFrame:
     mbp = mbp.rename(columns={"hospitalization_id": "stay_id"})
     mbp["recorded_dttm"] = to_naive_utc(mbp["recorded_dttm"])
 
+    _lo, _hi = _MAP_PLAUSIBLE
+    _n_before = int(mbp["vital_value"].notna().sum())
+    mbp = mbp[mbp["vital_value"].between(_lo, _hi)]
+    _n_dropped = _n_before - len(mbp)
+    if _n_dropped:
+        print(f"  MAP: dropped {_n_dropped:,} of {_n_before:,} records outside "
+              f"{_lo:g}-{_hi:g} mmHg before hourly aggregation "
+              f"({100 * _n_dropped / _n_before:.2f}%)")
+
     g = grid[["stay_id", "time_hour", "start_time", "end_time"]]
     mbp_g = mbp.merge(g, on="stay_id")
     mbp_hr = mbp_g[(mbp_g["recorded_dttm"] >= mbp_g["start_time"]) &
                    (mbp_g["recorded_dttm"] < mbp_g["end_time"])]
     mbp_agg = (mbp_hr.groupby(["stay_id", "time_hour"])["vital_value"]
-                     .mean().reset_index()
-                     .rename(columns={"vital_value": "mbp"}))
+                     .agg(mbp="mean", mbp_min="min", mbp_n="count")
+                     .reset_index())
     grid = grid.merge(mbp_agg, on=["stay_id", "time_hour"], how="left")
     return grid
 
@@ -2390,47 +2451,47 @@ def diagnose_ne_zero_at_t0(
 
 
 def build_features(cohort: pd.DataFrame, co: ClifOrchestrator, clif_dir: Path) -> tuple:
-    print("\nBuilding hourly grid...")
+    plog.checkpoint("Building the hourly grid")
     grid = build_hourly_grid(cohort)
     print(f"  {len(grid):,} patient-hours across {cohort['stay_id'].nunique()} patients")
 
-    print("Converting medication units via clifpy...")
+    plog.checkpoint("Converting medication units via clifpy")
     meds = _load_and_convert_meds(co, cohort["stay_id"].tolist())
 
-    print("Adding NE dose...")
+    plog.checkpoint("Adding NE dose")
     grid = add_ne_dose(grid, meds)
 
-    print("Adding vasopressin dose...")
+    plog.checkpoint("Adding vasopressin dose")
     grid = add_vaso_dose(grid, meds)
 
-    print("Adding MBP...")
+    plog.checkpoint("Adding MBP")
     grid = add_mbp(grid, clif_dir)
 
-    print("Adding ventilation (IMV)...")
+    plog.checkpoint("Adding ventilation (IMV)")
     grid = add_ventil(grid, clif_dir)
 
-    print("Adding RRT (CRRT + IHD)...")
+    plog.checkpoint("Adding RRT (CRRT + IHD)")
     grid = add_rrt(grid, clif_dir)
 
-    print("Adding steroids...")
+    plog.checkpoint("Adding steroids")
     grid = add_steroids(grid, clif_dir)
 
-    print("Adding vitals (heart rate, SpO2, temperature, respiratory rate)...")
+    plog.checkpoint("Adding vitals (heart rate, SpO2, temperature, respiratory rate)")
     grid = add_vitals(grid, clif_dir)
 
-    print("Adding NEE (norepinephrine equivalent dose)...")
+    plog.checkpoint("Adding NEE (norepinephrine equivalent dose)")
     grid = add_nee(grid, meds)
 
-    print("Adding NEE component doses (epinephrine, phenylephrine, dopamine)...")
+    plog.checkpoint("Adding NEE component doses (epinephrine, phenylephrine, dopamine)")
     grid = add_nee_components(grid, meds)
 
-    print("Adding labs (BUN, creatinine, lactate, WBC, platelet, hemoglobin, bilirubin)...")
+    plog.checkpoint("Adding labs (BUN, creatinine, lactate, WBC, platelet, hemoglobin, bilirubin)")
     grid = add_labs(grid, clif_dir)
 
-    print("Adding GCS (last observed per hour)...")
+    plog.checkpoint("Adding GCS (last observed per hour)")
     grid = add_gcs(grid, clif_dir)
 
-    print("Adding respiratory support (device_category, FiO2)...")
+    plog.checkpoint("Adding respiratory support (device_category, FiO2)")
     grid = add_resp_support(grid, clif_dir)
     po2_ok  = grid["po2_arterial"].between(0, 700)
     fio2_ok = grid["fio2_set"].between(0.21, 1.0)
@@ -2438,16 +2499,16 @@ def build_features(cohort: pd.DataFrame, co: ClifOrchestrator, clif_dir: Path) -
         po2_ok & fio2_ok, grid["po2_arterial"] / grid["fio2_set"], np.nan
     )
 
-    print("Adding explicit cessation flags (NE/vasopressin stopped events)...")
+    plog.checkpoint("Adding explicit cessation flags (NE/vasopressin stopped events)")
     grid = add_explicitly_stopped(grid, clif_dir)
 
-    print("Adding MAR action group (NE/vasopressin, last per hour)...")
+    plog.checkpoint("Adding MAR action group (NE/vasopressin, last per hour)")
     grid = add_mar_actions(grid, clif_dir)
 
-    print("Adding SOFA via clifpy (per patient, broadcast to all hours)...")
+    plog.checkpoint("Adding SOFA via clifpy (per patient, broadcast to all hours)")
     grid = add_hourly_sofa(grid, co)
 
-    print("Adding fluids (mL/hr × overlap hours from fluids_electrolytes meds)...")
+    plog.checkpoint("Adding fluids (mL/hr x overlap hours from fluids_electrolytes meds)")
     grid = add_fluids(grid, clif_dir, cohort)
 
     grid["urine_output"] = 0.0
@@ -2472,7 +2533,8 @@ _COHORT_COLS = [
     "stay_id", "hospital_death", "anchor_year_group",
     "traj_hours", "death_hour", "first_norepi_time", "trajectory_start",
     "age", "gender", "race", "weight",
-    "sepsis_onset_sofa", "initial_lactate", "cci_score",
+    "sepsis_onset_sofa", "initial_lactate", "initial_lactate_dttm",
+    "lactate_to_ne_hours", "cci_score",
     # Vasopressin timing relative to NE start (t=0)
     "vaso_before_traj",   # 1 if vasopressin in the 24 h immediately before t=0
     "vaso_before_ne",     # 1 if first vasopressin precedes t=0 at any lead time
@@ -2480,7 +2542,7 @@ _COHORT_COLS = [
     "first_vaso_time",    # first vasopressin admin anywhere in the hospitalization
     "first_vaso_time_pretraj",  # first vasopressin admin inside the 24 h pre-t=0 window
     "infection_dttm",
-    "location_category", "location_type",
+    "location_category", "location_type", "location_name",
     "hospital_id", "hospital_type",
     "location_category_end", "location_type_end",
     "icu_los_days", "hospital_los_days", "traj_end_reason",
@@ -2504,6 +2566,42 @@ _COHORT_COLS = [
 def main():
     PATIENT_LEVEL_DIR.mkdir(parents=True, exist_ok=True)
 
+    plog.banner(
+        f"01_clif_extract.py - {SITE_NAME}",
+        site=SITE_NAME, clif_dir=CLIF_DIR, output=PATIENT_LEVEL_DIR,
+        timezone=TIMEZONE, trajectory_hours=TRAJECTORY_HOURS,
+        ne_window_hours=NE_WINDOW_HOURS,
+    )
+    # CLIF tables this script reads directly (clifpy reads more of its own). Checking them
+    # here turns "KeyError 40 minutes into the extract" into a one-line answer at second zero.
+    # REQUIRED = read without an exists() guard, so the extract cannot proceed without it.
+    # OPTIONAL = already guarded in the reader, which degrades to blank columns per site.
+    _REQUIRED_TABLES = (
+        "hospitalization", "adt", "patient", "vitals", "labs",
+        "medication_admin_continuous", "medication_admin_intermittent",
+        "microbiology_culture", "crrt_therapy",
+    )
+    _OPTIONAL_TABLES = (
+        "patient_assessments",   # GCS
+        "respiratory_support",   # device_category / FiO2
+        "hospital_diagnosis",    # CCI + comorbidities
+        "patient_procedures",    # CVC placement
+    )
+    _missing = plog.require_inputs(**{
+        f"clif_{name}.parquet": CLIF_DIR / f"clif_{name}.parquet" for name in _REQUIRED_TABLES
+    })
+    if _missing:
+        raise SystemExit(
+            f"ERROR: {len(_missing)} required CLIF table(s) not found under {CLIF_DIR}: "
+            f"{', '.join(_missing)}.\nCheck CLIF_DIR in config/config.py and that the "
+            f"directory holds CLIF 2.1 parquet files named clif_<table>.parquet."
+        )
+    _absent_optional = [n for n in _OPTIONAL_TABLES
+                        if not (CLIF_DIR / f"clif_{n}.parquet").exists()]
+    if _absent_optional:
+        print(f"  NOTE: optional table(s) absent, the columns they feed will be blank: "
+              f"{', '.join(_absent_optional)}", flush=True)
+
     co = ClifOrchestrator(
         data_directory=str(CLIF_DIR),
         filetype="parquet",
@@ -2514,6 +2612,7 @@ def main():
     print("=" * 60)
     print("PHASE A: COHORT IDENTIFICATION")
     print("=" * 60)
+    plog.configure("01-A", total=15)
     (cohort_s3, cohort_rhee, cohort_rhee_clifpy,
      filter_s3, filter_rhee, filter_rhee_clifpy) = build_cohort(CLIF_DIR, co)
 
@@ -2527,6 +2626,7 @@ def main():
     print("\n" + "=" * 60)
     print("PHASE B: FEATURE EXTRACTION (union of all three cohorts)")
     print("=" * 60)
+    plog.configure("01-B", total=18)
 
     # Union cohort for features: one row per stay_id (prefer Sepsis-3 row where duplicated)
     union_cohort = (pd.concat([cohort_s3, cohort_rhee, cohort_rhee_clifpy])
@@ -2538,7 +2638,8 @@ def main():
     # Verify the invariant NE > 0 at t=0 (t=0 IS the first NE administration) and
     # attribute any violation to its cause.  Affected patients are NOT excluded —
     # they are genuine NE patients whose first hourly mean is a plumbing artifact.
-    print("\nVerifying NE > 0 at t=0...")
+    plog.configure("01-C", total=3)
+    plog.checkpoint("Verifying NE > 0 at t=0")
     ne_zero_diag = diagnose_ne_zero_at_t0(features, union_cohort, meds_converted, CLIF_DIR)
     ne_zero_diag.to_csv(PATIENT_LEVEL_DIR / "ne_zero_at_t0_diagnostic.csv", index=False)
 
@@ -2574,7 +2675,7 @@ def main():
     pd.DataFrame(filter_rhee_clifpy).to_csv(
         PATIENT_LEVEL_DIR / "cohort_filter_counts_rhee_clifpy.csv", index=False
     )
-    print("Saved filter count CSVs.")
+    plog.checkpoint("Saved the filter-count CSVs")
 
     print(f"\nFeatures: {len(features):,} rows | "
           f"{features['stay_id'].nunique():,} patients")
@@ -2584,6 +2685,7 @@ def main():
         cols = [c for c in _COHORT_COLS if c in df.columns]
         df[cols].to_parquet(path, index=False)
 
+    plog.checkpoint("Writing cohort and feature parquet files")
     _save_cohort(cohort_s3,          PATIENT_LEVEL_DIR / "cohort_sepsis3.parquet")
     _save_cohort(cohort_rhee,        PATIENT_LEVEL_DIR / "cohort_rhee.parquet")
     _save_cohort(cohort_rhee_clifpy, PATIENT_LEVEL_DIR / "cohort_rhee_clifpy.parquet")
@@ -2595,6 +2697,7 @@ def main():
     print("  cohort_rhee_clifpy.parquet")
     print("  features.parquet  (union — filter to cohort IDs in downstream scripts)")
     print("  ne_zero_at_t0_diagnostic.csv")
+    plog.finish(f"extract complete for {SITE_NAME}")
 
 
 if __name__ == "__main__":

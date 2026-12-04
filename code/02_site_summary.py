@@ -9,6 +9,12 @@ Reads (PHI, local only):
   output/patient_level_data_<SITE>/features.parquet          (union; filtered here to cohort)
   output/patient_level_data_<SITE>/cohort_filter_counts_<cohort>.csv
 
+Restricted to the main-analysis year window from config/config.py (ANALYSIS_YEAR_MIN /
+ANALYSIS_YEAR_MAX, applied through code/year_window.py). The extract keeps every year, so the
+window shows up here as an extra "Restricted to analysis years ..." row in the filter cascade.
+secular_trend_by_year.csv is the one output computed over ALL years — it is the supplement that
+shows what the excluded years looked like (see 10_supplement_year_trends.py).
+
 Writes only aggregates (CSV + one JSON) to output/upload_to_box_<SITE>/<cohort>/ — no
 patient-level data leaves the site. cohort_tables.json carries the per-cohort Table 1
 (baseline at t=0), Table 2 (never- vs ever-vasopressin, incl. Mann-Whitney U for van Elteren
@@ -35,6 +41,11 @@ import numpy as np
 import pandas as pd
 from scipy.stats import mannwhitneyu, chi2_contingency
 
+sys.path.insert(0, str(Path(__file__).parent))
+import year_window as _yw                      # noqa: E402  (needs the path insert above)
+import analysis_variants as _av                # noqa: E402  (window / model-arm layout)
+import pipeline_log as plog                    # noqa: E402  (checkpoint / timing output)
+
 # ============================================================
 # CONFIGURATION
 # ============================================================
@@ -60,6 +71,7 @@ _parser.add_argument("--cohort", default="both",
                      choices=["sepsis3", "rhee", "rhee_clifpy", "both"],
                      help="Which cohort file to read (cohort_<cohort>.parquet); "
                           "'both' (default) runs sepsis3, rhee, and rhee_clifpy")
+_av.add_window_arg(_parser)
 _cli_args, _passthrough_args = _parser.parse_known_args()
 
 if _cli_args.cohort == "both":
@@ -68,6 +80,7 @@ if _cli_args.cohort == "both":
         _cmd = [sys.executable, __file__, "--cohort", _c]
         if _cli_args.site:
             _cmd += ["--site", _cli_args.site]
+        _cmd += ["--window", _cli_args.window]
         _cmd += _passthrough_args
         print(f"[02_site_summary] $ {' '.join(_cmd)}", flush=True)
         _result = subprocess.run(_cmd)
@@ -88,6 +101,19 @@ if OUTPUT_ROOT is None:
     raise SystemExit("ERROR: OUTPUT_ROOT is not set in config/config.py.")
 OUTPUT_ROOT = Path(OUTPUT_ROOT)
 
+# Calendar years entering this run (see config/config.py, code/year_window.py and
+# code/analysis_variants.py). Everything in this script except write_secular_trend_by_year()
+# is computed on the windowed frames; that one writer deliberately uses every year the
+# extract captured, which is why it is identical in both windows and is written only once
+# (by the main-window run) rather than duplicated into the _allyears tree.
+#
+# --window all makes the bounds (None, None), i.e. no restriction at all; the outputs then
+# go to a parallel <cohort>_allyears directory so the two windows never overwrite each other.
+WINDOW = _cli_args.window
+YEAR_MIN, YEAR_MAX = _av.window_bounds(WINDOW, _cfg)
+YEAR_LABEL = _av.window_label(WINDOW, _cfg)
+COHORT_DIR = _av.cohort_dir_name(_cli_args.cohort, WINDOW)
+
 RANDOM_SEED      = 42
 TRAIN_FRAC       = 0.70
 VAL_FRAC         = 0.15
@@ -99,7 +125,7 @@ ROUND_N          = 3        # decimal places for continuous statistics
 # Clinical features summarised at vasopressin initiation
 # urine_output excluded: all zero in CLIF 2.1.0
 ANALYSIS_FEATURES_CONT = [
-    "time_hour", "norepinephrine", "nee", "mbp", "sofa",
+    "time_hour", "norepinephrine", "nee", "mbp", "mbp_min", "sofa",
     "lactate", "creatinine", "bun", "fluids",
 ]
 ANALYSIS_FEATURES_BIN  = ["ventil", "rrt", "steroid"]
@@ -115,7 +141,29 @@ BL_CATEGORICAL = ["gender", "race", "location_category", "location_type", "hospi
 # Continuous features aggregated in the new ICU-type / hospital initiation
 # breakdown CSVs (subset of ANALYSIS_FEATURES_CONT — everything except
 # fluids, which isn't part of the cross-site box/whisker-by-group plots).
-GROUP_BREAKDOWN_FEATURES = ["time_hour", "norepinephrine", "nee", "mbp", "sofa", "lactate", "creatinine", "bun"]
+GROUP_BREAKDOWN_FEATURES = ["time_hour", "norepinephrine", "nee", "mbp", "mbp_min", "sofa", "lactate", "creatinine", "bun"]
+
+# Include patients already receiving vasopressin at or before t=0 in the AT-INITIATION
+# statistics only (feature_at_initiation*.csv and initiation_profile_by_icu.csv).
+#
+# These patients are started on both drugs essentially together: median vaso_to_ne_hours is
+# -0.12 to -0.25 h across the CLIF sites and 84-92% are within one hour of NE start, so
+# vasopressin was a simultaneous decision rather than a later escalation. Dropping them does
+# not remove noise, it removes the fastest real decisions -- and it does so unevenly, because
+# their prevalence ranges from 7% of NE starts in Rush's ED to 47% in NU's CT ICU. Excluded,
+# the ED looks like one of the fastest locations to add vasopressin; included, it is one of
+# the slowest, and the exclusion is the entire reason the two readings disagree.
+#
+# They remain excluded everywhere else (cohort counts, Table 1/2/3, the split, 04 and 05),
+# because for a discrete-time hazard model a patient already on vasopressin has no at-risk
+# hours to contribute. Only the descriptive at-initiation timing changes here.
+#
+# MAX_VASO_LEAD_HOURS caps how far ahead of NE vasopressin may start and still count as
+# simultaneous; None includes every such patient. A small tail is genuinely prior rather than
+# simultaneous (4.5% of them at UCMC, 1.3% NU, 0.5% Rush start vasopressin >12 h before NE,
+# up to 717 h), and those enter as time_hour = 0, which understates their true interval.
+AT_INIT_INCLUDE_SIMULTANEOUS_VASO = True
+MAX_VASO_LEAD_HOURS: float | None = None
 
 # ICU-type canonicalization (same mapping used in 04_site_variation_analysis.py,
 # kept in sync for consistent labels across baseline tables and variance analyses).
@@ -220,29 +268,52 @@ def _smd_bin(p1, p2):
 # DATA LOADING AND SPLITTING
 # ============================================================
 
-def load_and_split():
-    """Load cohort + features; add ever_vaso flag; split 70/15/15 by patient."""
-    coh_all = pd.read_parquet(INPUT_DIR / f"cohort_{COHORT_NAME}.parquet")
-    feat_all = pd.read_parquet(INPUT_DIR / "features.parquet")
+def read_raw():
+    """Read the patient-level cohort + features for this cohort, over EVERY available year.
+
+    The main-analysis year window is NOT applied here. main() applies it (via year_window) to
+    produce the frames every main-analysis output is built from, and keeps these unfiltered
+    frames for the secular-trend supplement (write_secular_trend_by_year).
+    """
+    coh = pd.read_parquet(INPUT_DIR / f"cohort_{COHORT_NAME}.parquet")
+    feat = pd.read_parquet(INPUT_DIR / "features.parquet")
     # Filter features to this cohort's patients
-    feat_all = feat_all[feat_all["stay_id"].isin(set(coh_all["stay_id"]))].copy()
+    feat = feat[feat["stay_id"].isin(set(coh["stay_id"]))].copy()
+    return coh, feat
+
+
+def prepare_frames(coh_all, feat_all, verbose: bool = True):
+    """LOCF, drop patients already on vasopressin at t<=0, and flag ever_vaso.
+
+    Returns (coh, feat, feat_at_init). Shared by load_and_split (main analysis, year-windowed)
+    and write_secular_trend_by_year (supplement, all years), so the supplement's definitions of
+    "ever vasopressin", "NEE in the hour before initiation" and "time to initiation" are exactly
+    the main analysis's, differing only in which years are included.
+    """
     coh  = coh_all
     feat = feat_all
 
-    # Exclude patients on vasopressin at or before t=0
     feat = feat.sort_values(["stay_id", "time_hour"])
     vaso_at_t0 = feat[feat["time_hour"] <= 0].groupby("stay_id")["action_vaso"].max()
     vaso_at_t0_ids = set(vaso_at_t0[vaso_at_t0 == 1].index)
-    if vaso_at_t0_ids:
-        n_excl = int(coh["stay_id"].isin(vaso_at_t0_ids).sum())
-        print(f"  Excluding {n_excl} patients with action_vaso=1 at t<=0")
-        coh  = coh[~coh["stay_id"].isin(vaso_at_t0_ids)].copy()
-        feat = feat[~feat["stay_id"].isin(vaso_at_t0_ids)].copy()
 
-    # LOCF per patient for continuous features before any analysis
+    # LOCF per patient for continuous features before any analysis. Done BEFORE the t<=0
+    # exclusion so feat_at_init below, which keeps those patients, gets the same carry-forward.
     for col in ANALYSIS_FEATURES_CONT:
         if col in feat.columns:
             feat[col] = feat.groupby("stay_id")[col].ffill()
+
+    # The at-initiation frame keeps patients already on vasopressin at t<=0; the main frame
+    # does not. See AT_INIT_INCLUDE_SIMULTANEOUS_VASO for why the two differ.
+    feat_at_init = feat.copy()
+
+    # Exclude patients on vasopressin at or before t=0 from everything else
+    if vaso_at_t0_ids:
+        n_excl = int(coh["stay_id"].isin(vaso_at_t0_ids).sum())
+        if verbose:
+            print(f"  Excluding {n_excl} patients with action_vaso=1 at t<=0")
+        coh  = coh[~coh["stay_id"].isin(vaso_at_t0_ids)].copy()
+        feat = feat[~feat["stay_id"].isin(vaso_at_t0_ids)].copy()
 
     # Patient-level: ever received vasopressin during trajectory
     ever_vaso = (
@@ -253,6 +324,17 @@ def load_and_split():
     )
     coh = coh.merge(ever_vaso, on="stay_id", how="left")
     coh["ever_vaso"] = coh["ever_vaso"].fillna(0).astype(int)
+
+    return coh, feat, feat_at_init
+
+
+def load_and_split(coh_all, feat_all):
+    """prepare_frames + a deterministic 70/15/15 patient-level split.
+
+    `coh_all` / `feat_all` are already restricted to the main-analysis year window by main(),
+    so the split (and therefore every downstream output) covers only those years.
+    """
+    coh, feat, feat_at_init = prepare_frames(coh_all, feat_all)
 
     # Patient-level split (deterministic)
     ids = coh["stay_id"].values.copy()
@@ -274,18 +356,37 @@ def load_and_split():
     coh["split"] = coh["stay_id"].map(_split_label)
     feat = feat.merge(coh[["stay_id", "split", "ever_vaso"]], on="stay_id", how="left")
 
-    return coh, feat, coh_all, feat_all
+    return coh, feat, coh_all, feat_all, feat_at_init
 
 
 # ============================================================
 # OUTPUT 1: cohort_filter_counts.csv (copy as-is)
 # ============================================================
 
-def write_filter_counts():
+def write_filter_counts(year_retained: int | None = None,
+                        year_excluded: int = 0,
+                        year_label: str = ""):
+    """Copy the extract's filter cascade, appending the main-analysis year restriction.
+
+    The extract keeps every year, so the window is a cohort step like any other and belongs in
+    the cascade — otherwise 09's patient flow diagram would show a final N that does not match
+    what the tables report. It is written as a retained-count "Restricted to ..." stage (see
+    year_window.filter_count_row), which is the form 09's flow_stages already understands.
+    """
     src = INPUT_DIR / f"cohort_filter_counts_{COHORT_NAME}.csv"
     dst = OUTPUT_DIR / f"cohort_filter_counts_{COHORT_NAME}.csv"
-    shutil.copy2(src, dst)
-    print(f"  Copied  {dst.name}")
+
+    if year_retained is None or year_excluded == 0:
+        shutil.copy2(src, dst)
+        print(f"  Copied  {dst.name}")
+        return
+
+    fc = pd.read_csv(src)
+    row = _yw.filter_count_row(year_retained, year_excluded, year_label)
+    # Appended last: the window is applied after the extract's final cohort step.
+    fc = pd.concat([fc, pd.DataFrame([row])], ignore_index=True)
+    fc.to_csv(dst, index=False)
+    print(f"  Wrote   {dst.name}  (+ year-window stage: {row['step']})")
 
 
 # ============================================================
@@ -445,6 +546,10 @@ def write_baseline_table1(coh):
 # ============================================================
 
 SNAPSHOT = "hour_before_initiation"
+# Minimum vasopressin initiators for an individual unit (location_name) to be reported.
+# Units are small and more site-identifiable than a location_type, so this sits well above
+# the SUPPRESS_K cell floor used elsewhere.
+MIN_UNIT_N = 30
 
 
 def _initiation_rows(feat):
@@ -470,9 +575,25 @@ def _initiation_rows(feat):
     return out.drop(columns=["vaso_hour"])
 
 
+_STAT_KEYS = ("mean", "sd", "median", "q25", "q75", "min", "max",
+              "geo_mean", "mean_log1p", "sd_log1p", "pct_le2")
+
+
 def _feature_stats_row(arr: pd.Series, n_total: int, extra: dict | None = None) -> dict:
     """One suppressed mean/sd/median/q25/q75/min/max row for a numeric array,
-    given the (unfiltered) group total used for n_missing."""
+    given the (unfiltered) group total used for n_missing.
+
+    Also carries log-scale statistics, which the arithmetic ones cannot substitute for on a
+    right-skewed duration like time_hour. There the arithmetic mean is set by the few very late
+    values and the median is too coarse to separate groups at all (half of every location
+    initiates within 2-3 integer hours, so the medians tie). mean_log1p = mean of log(1+x), its
+    back-transform geo_mean = expm1(mean_log1p) is the geometric mean on the original scale, and
+    sd_log1p is the dispersion on that scale. pct_le2 is the share at or below 2 (hours), which
+    is the most interpretable single number for a duration and separates locations most strongly.
+
+    Log stats are emitted only when every value is >= 0, so they are absent for any feature that
+    can go negative rather than silently computed on a clipped array.
+    """
     n      = len(arr)
     n_miss = n_total - n
     row = dict(extra or {})
@@ -484,8 +605,18 @@ def _feature_stats_row(arr: pd.Series, n_total: int, extra: dict | None = None) 
             "q75":    _r(arr.quantile(0.75)),
             "min":    _r(arr.min()),    "max":    _r(arr.max()),
         })
+        if float(arr.min()) >= 0:
+            _lg = np.log1p(arr.astype(float))
+            row.update({
+                "geo_mean":   _r(float(np.expm1(_lg.mean()))),
+                "mean_log1p": _r(float(_lg.mean())),
+                "sd_log1p":   _r(float(_lg.std())),
+                "pct_le2":    _r(100.0 * float((arr <= 2).mean())),
+            })
+        else:
+            row.update({k: None for k in ("geo_mean", "mean_log1p", "sd_log1p", "pct_le2")})
     else:
-        row.update({k: None for k in ("mean", "sd", "median", "q25", "q75", "min", "max")})
+        row.update({k: None for k in _STAT_KEYS})
     return row
 
 
@@ -523,30 +654,56 @@ def write_feature_at_initiation_by_group(coh, feat):
     coh = coh.copy()
     coh["_effective_location"] = _canon_icu_series(eff)
 
+    # (group column, output file, canonicaliser, column carried through, minimum patients)
+    # location_name is the individual unit; it carries its canonical location_type so the
+    # cross-site plot can colour units by type, and needs a higher patient floor than the
+    # type-level breakdown because units are small and site-identifiable.
     group_specs = [
-        ("_effective_location", "feature_at_initiation_by_icu.csv",         None,                   False),
-        ("hospital_id",         "feature_at_initiation_by_hospital.csv",     None,                   True),
-        ("hospital_type",       "feature_at_initiation_by_hospital_type.csv", _canon_hospital_type,  False),
+        ("_effective_location", "feature_at_initiation_by_icu.csv",           None,                  None,              0),
+        ("hospital_id",         "feature_at_initiation_by_hospital.csv",      None,                  "hospital_type",   0),
+        ("hospital_type",       "feature_at_initiation_by_hospital_type.csv", _canon_hospital_type,  None,              0),
+        ("location_name",       "feature_at_initiation_by_location_name.csv", None,                  "location_type",   MIN_UNIT_N),
     ]
-    for group_col, fname, canon_fn, with_hospital_type in group_specs:
+    for group_col, fname, canon_fn, carry_col, min_n in group_specs:
         if group_col not in coh.columns:
             print(f"  SKIP {fname}: no '{group_col}' column for this site")
             continue
 
         keep_cols = ["stay_id", group_col]
-        if with_hospital_type and "hospital_type" in coh.columns:
-            keep_cols.append("hospital_type")
+        if carry_col and carry_col in coh.columns and carry_col != group_col:
+            keep_cols.append(carry_col)
         group_map = coh[keep_cols].copy()
+        # location_type is only populated for ICU rows in ADT; ward / ED / step-down
+        # locations carry location_category only. Fall back to it so those units get their
+        # real type instead of "Unknown" (same rule as _effective_location above).
+        if carry_col == "location_type" and "location_category" in coh.columns:
+            _lt = group_map["location_type"]
+            _miss = _lt.isna() | _lt.astype(str).str.lower().str.strip().isin(["none", "nan", ""])
+            group_map.loc[_miss, "location_type"] = coh.loc[group_map.index[_miss], "location_category"]
         if canon_fn is not None:
             group_map[group_col] = canon_fn(group_map[group_col])
         if "hospital_type" in group_map.columns:
             group_map["hospital_type"] = _canon_hospital_type(group_map["hospital_type"])
+        if "location_type" in group_map.columns:
+            group_map["location_type"] = _canon_icu_series(group_map["location_type"])
         group_map = group_map.dropna(subset=[group_col])
 
         merged = init.merge(group_map, on="stay_id", how="inner")
         if merged.empty:
             print(f"  SKIP {fname}: no initiating patients with a known '{group_col}'")
             continue
+
+        if min_n:
+            _sizes = merged.groupby(group_col)["stay_id"].nunique()
+            _keep = set(_sizes[_sizes >= min_n].index)
+            _dropped = len(_sizes) - len(_keep)
+            merged = merged[merged[group_col].isin(_keep)]
+            if _dropped:
+                print(f"  {fname}: {_dropped} of {len(_sizes)} {group_col} groups below "
+                      f"{min_n} initiators - omitted")
+            if merged.empty:
+                print(f"  SKIP {fname}: no '{group_col}' group reaches {min_n} initiators")
+                continue
 
         rows = []
         for grp, sub in merged.groupby(group_col):
@@ -555,6 +712,9 @@ def write_feature_at_initiation_by_group(coh, feat):
             if "hospital_type" in sub.columns:
                 modal = sub["hospital_type"].mode(dropna=True)
                 extra["hospital_type"] = modal.iloc[0] if len(modal) else None
+            if "location_type" in sub.columns:
+                modal = sub["location_type"].mode(dropna=True)
+                extra["location_type"] = modal.iloc[0] if len(modal) else None
             for col in GROUP_BREAKDOWN_FEATURES:
                 if col not in sub.columns:
                     continue
@@ -564,6 +724,128 @@ def write_feature_at_initiation_by_group(coh, feat):
         out = OUTPUT_DIR / fname
         pd.DataFrame(rows).to_csv(out, index=False)
         print(f"  Wrote   {out.name}")
+
+
+# ============================================================
+# OUTPUT 4b2: secular_trend_by_year.csv  (SUPPLEMENT — all years, not just the window)
+# ============================================================
+# The one output in this script computed over EVERY year the extract captured, not just the
+# main-analysis window. It answers "would a different year window have changed the answer?" for
+# the three quantities the paper's conclusions rest on:
+#
+#   pct_ever_vaso   share of NE-start patients who ever receive vasopressin  (feature "ever_vaso")
+#   nee             NEE in the HOUR BEFORE vasopressin starts (mcg/kg/min)
+#   time_hour       hours from NE start to vasopressin start
+#
+# Populations match the main analysis exactly, which is why prepare_frames() is reused:
+#   - pct_ever_vaso denominator = NE-start patients after the vasopressin-at-t<=0 exclusion
+#     (the escalation population the hazard model is fit on), so it is directly comparable to
+#     split_counts.csv.
+#   - nee / time_hour = vasopressin initiators, on the same hour-before snapshot and the same
+#     AT_INIT_INCLUDE_SIMULTANEOUS_VASO rule as feature_at_initiation.csv.
+#
+# Output shape deliberately matches feature_at_initiation_by_*.csv (group_column / group /
+# feature / suppressed stats), so 10_supplement_year_trends.py can read it with the same code.
+# Cell suppression applies per year, so a thin early year shows n but no statistics.
+SECULAR_TREND_FEATURES = ["nee", "time_hour"]
+
+
+def write_secular_trend_by_year(coh_all_years, feat_all_years):
+    """Vasopressin use, NEE before initiation, and time to initiation, by year of NE start."""
+    if _yw.YEAR_COL not in coh_all_years.columns:
+        print(f"  SKIP secular_trend_by_year.csv: no '{_yw.YEAR_COL}' column for this site")
+        return
+
+    # Same preparation as the main analysis, on the unwindowed frames.
+    coh_sec, feat_sec, feat_at_init_sec = prepare_frames(
+        coh_all_years, feat_all_years, verbose=False
+    )
+
+    # The at-initiation population follows the main analysis's rule (see the constant's note):
+    # with simultaneous vasopressin+NE starts included, it is built from the pre-exclusion frames.
+    if AT_INIT_INCLUDE_SIMULTANEOUS_VASO:
+        coh_init_sec, feat_init_sec = coh_all_years, feat_at_init_sec
+        if MAX_VASO_LEAD_HOURS is not None and "vaso_to_ne_hours" in coh_init_sec.columns:
+            _lead = pd.to_numeric(coh_init_sec["vaso_to_ne_hours"], errors="coerce")
+            _too_early = set(coh_init_sec.loc[_lead > MAX_VASO_LEAD_HOURS, "stay_id"])
+            if _too_early:
+                coh_init_sec = coh_init_sec[~coh_init_sec["stay_id"].isin(_too_early)].copy()
+                feat_init_sec = feat_init_sec[~feat_init_sec["stay_id"].isin(_too_early)].copy()
+    else:
+        _prior = (set(coh_sec.loc[coh_sec["vaso_before_traj"] == 1, "stay_id"])
+                  if "vaso_before_traj" in coh_sec.columns else set())
+        coh_init_sec = coh_sec
+        feat_init_sec = (feat_sec[~feat_sec["stay_id"].isin(_prior)].copy()
+                         if _prior else feat_sec)
+
+    year_of = coh_all_years.set_index("stay_id")[_yw.YEAR_COL]
+    init = _initiation_rows(feat_init_sec)
+    init = init[init["stay_id"].isin(set(coh_init_sec["stay_id"]))].copy()
+    init["_year"] = init["stay_id"].map(year_of)
+
+    coh_sec = coh_sec.copy()
+    coh_sec["_year"] = coh_sec["stay_id"].map(year_of)
+
+    rows = []
+    for year in sorted(set(coh_sec["_year"].dropna()) | set(init["_year"].dropna()),
+                       key=lambda v: (_yw.year_point(v), str(v))):
+        extra = {
+            "group_column": _yw.YEAR_COL,
+            "group": year,
+            "year_point": _yw.year_point(year),
+            "in_analysis_window": int(_yw.in_window(year, YEAR_MIN, YEAR_MAX)),
+            "snapshot": SNAPSHOT,
+        }
+
+        # --- vasopressin use: a proportion, so it gets its own row shape ---
+        denom = coh_sec[coh_sec["_year"] == year]
+        n_denom = len(denom)
+        n_vaso = int((denom["ever_vaso"] == 1).sum())
+        use_row = {**extra, "feature": "ever_vaso",
+                   "n": _n_str(n_denom), "n_missing": 0}
+        if n_denom >= SUPPRESS_K and n_vaso >= SUPPRESS_K and (n_denom - n_vaso) >= SUPPRESS_K:
+            # Wilson 95% CI: it stays inside [0, 100] for the small early-year counts where a
+            # normal-approximation interval would run past 0 or 100.
+            p = n_vaso / n_denom
+            z = 1.959963984540054
+            den = 1.0 + z * z / n_denom
+            centre = (p + z * z / (2 * n_denom)) / den
+            half = (z * np.sqrt(p * (1 - p) / n_denom + z * z / (4 * n_denom ** 2))) / den
+            use_row.update({
+                "mean":   _r(100.0 * p),      # percent, to match the other *_pct outputs
+                "sd":     _r(100.0 * np.sqrt(p * (1 - p) / n_denom)),   # SE of the proportion
+                "median": _r(100.0 * p),
+                "q25":    _r(100.0 * max(0.0, centre - half)),           # Wilson lower bound
+                "q75":    _r(100.0 * min(1.0, centre + half)),           # Wilson upper bound
+                "min": None, "max": None,
+                "geo_mean": None, "mean_log1p": None, "sd_log1p": None, "pct_le2": None,
+                "n_vaso": _n_str(n_vaso),
+            })
+        else:
+            use_row.update({k: None for k in _STAT_KEYS})
+            use_row["n_vaso"] = _n_str(n_vaso)
+        use_row["n_initiators"] = None     # see the README: a different population from n_vaso
+        rows.append(use_row)
+
+        # --- NEE and time to initiation among that year's initiators ---
+        sub = init[init["_year"] == year]
+        n_init = len(sub)
+        for col in SECULAR_TREND_FEATURES:
+            if col not in sub.columns:
+                continue
+            arr = pd.to_numeric(sub[col], errors="coerce").dropna()
+            rows.append(_feature_stats_row(
+                arr, n_init,
+                extra={**extra, "feature": col,
+                       "n_vaso": None,             # not the ever_vaso numerator — see README
+                       "n_initiators": _n_str(n_init)},
+            ))
+
+    out = OUTPUT_DIR / "secular_trend_by_year.csv"
+    pd.DataFrame(rows).to_csv(out, index=False)
+    n_in = sum(1 for r in rows if r["feature"] == "ever_vaso" and r["in_analysis_window"])
+    n_tot = sum(1 for r in rows if r["feature"] == "ever_vaso")
+    print(f"  Wrote   {out.name}  ({n_tot} years, {n_in} inside the {YEAR_LABEL} window)")
 
 
 # ============================================================
@@ -577,6 +859,7 @@ def write_feature_at_initiation_by_group(coh, feat):
 INITIATION_PROFILE_FEATURES = [
     # (column, label)                                 source
     ("mbp",                "MAP, hour before initiation (mmHg)"),      # features, hour before initiation
+    ("mbp_min",            "Worst MAP, hour before initiation (mmHg)"),
     ("bun",                "BUN, hour before initiation (mg/dL)"),
     ("creatinine",         "Creatinine, hour before initiation (mg/dL)"),
     ("gcs",                "GCS, hour before initiation"),
@@ -637,16 +920,17 @@ def write_initiation_profile_by_icu(coh, feat):
 _PRESSOR_COLS = ["norepinephrine", "epinephrine", "dopamine", "phenylephrine", "angiotensin ii"]
 
 # variable -> (label unused here; kept only as column name) for each table.
-TABLE1_CONT = ["age", "weight", "cci_score", "norepinephrine", "nee", "heart_rate", "mbp",
+TABLE1_CONT = ["age", "weight", "cci_score", "norepinephrine", "nee", "heart_rate", "mbp", "mbp_min",
                "respiratory_rate", "temperature", "gcs", "sepsis_onset_sofa", "wbc",
-               "initial_lactate", "creatinine", "bun", "hemoglobin", "platelet", "bilirubin",
+               "initial_lactate", "lactate_to_ne_hours",
+               "creatinine", "bun", "hemoglobin", "platelet", "bilirubin",
                "icu_los_days", "hospital_los_days", "vaso_init_hour"]
 TABLE1_BIN = ["_male", "ventil", "rrt"]
 
 TABLE2_CONT = TABLE1_CONT
 TABLE2_BIN = TABLE1_BIN + ["hospital_death"]
 
-TABLE3_CONT = ["vaso_init_hour", "norepinephrine", "nee", "heart_rate", "mbp",
+TABLE3_CONT = ["vaso_init_hour", "norepinephrine", "nee", "heart_rate", "mbp", "mbp_min",
                "respiratory_rate", "temperature", "gcs", "sofa", "wbc", "lactate",
                "creatinine", "bun", "hemoglobin", "platelet", "bilirubin"]
 TABLE3_BIN = ["ventil", "rrt"]
@@ -983,7 +1267,11 @@ sizes are near K.
 
 ### feature_at_initiation.csv
 Feature values at the first vasopressin initiation timestep per initiating patient.
-Columns: feature, n, n_missing, mean, sd, median, q25, q75, min, max.
+Columns: feature, n, n_missing, mean, sd, median, q25, q75, min, max, geo_mean, mean_log1p, sd_log1p, pct_le2.
+The last four are log-scale summaries (geometric mean, mean and SD of log(1+x), and the
+share at or below 2) and are emitted only for features whose values are all >= 0. They exist
+because neither the arithmetic mean nor the median describes a right-skewed duration well:
+the mean follows the few very late values, and the median is too coarse to separate groups.
 
 ### feature_at_initiation_by_icu.csv / feature_at_initiation_by_hospital.csv
 Same feature-at-initiation statistics as feature_at_initiation.csv, but broken down by
@@ -993,7 +1281,33 @@ at-initiation plots. Absent for sites without a usable location_type/hospital_id
 or where a site has fewer than 2 groups (e.g. single-hospital sites for the hospital file).
 The hospital file also carries a hospital_type column (academic/community/unknown,
 canonicalized) alongside each hospital_id group.
-Columns: group_column, group, hospital_type, feature, n, n_missing, mean, sd, median, q25, q75, min, max.
+Columns: group_column, group, hospital_type, feature, n, n_missing, mean, sd, median, q25, q75, min, max,
+geo_mean, mean_log1p, sd_log1p, pct_le2 (see above).
+
+### secular_trend_by_year.csv
+SUPPLEMENT. The only file here computed over EVERY year in the extract rather than the
+{YEAR_LABEL} main-analysis window, so the excluded years can be inspected instead of assumed.
+One row per (year x feature), where feature is:
+- `ever_vaso`  — share of NE-start patients who ever received vasopressin. `n` is the
+  denominator (NE-start patients after the vasopressin-at-t<=0 exclusion, as in
+  split_counts.csv) and `n_vaso` the numerator; `mean`/`median` are that share as a PERCENT
+  and `q25`/`q75` are its Wilson 95% confidence bounds (NOT quartiles); min/max are blank.
+- `nee`        — NEE in the hour before vasopressin started (mcg/kg/min), among initiators.
+- `time_hour`  — hours from NE start to vasopressin start, among initiators.
+  For these two, `n_initiators` is that year's initiators and `n` is how many of them have the
+  value (`n_missing` = the rest: a patient starting vasopressin in hour 0 has no earlier hour).
+
+`n_vaso` and `n_initiators` count DIFFERENT populations and only one is ever populated per
+row: `n_initiators` includes the simultaneous vasopressin+NE starts that `ever_vaso`'s
+denominator excludes (AT_INIT_INCLUDE_SIMULTANEOUS_VASO), exactly as feature_at_initiation.csv
+and split_counts.csv differ.
+`group` is the anchor_year_group label (a single year at CLIF sites, a 3-year band in MIMIC),
+`year_point` its numeric midpoint for plotting, and `in_analysis_window` whether that year
+enters the main analysis. Suppression is applied per year, so a thin early year reports n
+with blank statistics.
+Columns: group_column, group, year_point, in_analysis_window, snapshot, feature, n, n_vaso,
+n_initiators, n_missing, mean, sd, median, q25, q75, min, max, geo_mean, mean_log1p, sd_log1p,
+pct_le2.
 
 ### cohort_tables.json
 Per-cohort aggregates for the paper tables (no patient-level data; any per-variable
@@ -1023,47 +1337,98 @@ def main():
 
     # Read patient-level intermediate (PHI, local); write shareable aggregates.
     INPUT_DIR  = OUTPUT_ROOT / "output" / f"patient_level_data_{SITE_NAME}"
-    OUTPUT_DIR = OUTPUT_ROOT / "output" / f"upload_to_box_{SITE_NAME}" / COHORT_NAME
+    OUTPUT_DIR = OUTPUT_ROOT / "output" / f"upload_to_box_{SITE_NAME}" / COHORT_DIR
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    print(f"Site:   {SITE_NAME}")
-    print(f"Cohort: {COHORT_NAME}")
-    print(f"Input:  {INPUT_DIR}")
-    print(f"Output: {OUTPUT_DIR}\n")
+    plog.configure("02", total=9)
+    plog.install_crash_reporter()
+    plog.banner(
+        f"02_site_summary.py - {SITE_NAME} / {COHORT_NAME} / window={WINDOW}",
+        site=SITE_NAME, cohort=COHORT_NAME, window=f"{WINDOW} ({YEAR_LABEL})",
+        input=INPUT_DIR, output=OUTPUT_DIR,
+    )
+    # Named up front so a site missing an extract output learns it here, not 200 lines in.
+    if plog.require_inputs(**{
+        f"cohort_{COHORT_NAME}.parquet": INPUT_DIR / f"cohort_{COHORT_NAME}.parquet",
+        "features.parquet":              INPUT_DIR / "features.parquet",
+    }):
+        raise SystemExit(
+            f"ERROR: 02 needs 01's output for {SITE_NAME}. Run 01_clif_extract.py (or "
+            f"01b_mimic_extract.py) first, then check OUTPUT_ROOT / SITE_NAME in config/config.py."
+        )
 
-    print("[1/7] Filter counts")
-    write_filter_counts()
+    plog.checkpoint("Reading patient-level data (all years)")
+    coh_all_years, feat_all_years = read_raw()
+    print(f"  {len(coh_all_years):,} patients, {len(feat_all_years):,} patient-hours "
+          f"before the year window")
 
-    print("[2/7] Loading + splitting")
-    coh, feat, coh_raw, feat_raw = load_and_split()
+    # The main-analysis year window. Applied once, here, so every output below except the
+    # secular-trend supplement is built from the windowed frames.
+    coh_win, feat_win, n_year_excl, _ = _yw.filter_cohort_and_features(
+        coh_all_years, feat_all_years, YEAR_MIN, YEAR_MAX, site=SITE_NAME
+    )
+
+    plog.checkpoint("Filter counts")
+    write_filter_counts(len(coh_win), n_year_excl, YEAR_LABEL)
+
+    plog.checkpoint("Loading + splitting (70/15/15 patient-level split)")
+    coh, feat, coh_raw, feat_raw, feat_at_init = load_and_split(coh_win, feat_win)
     tr, va, te = [(coh["split"] == s).sum() for s in ("train", "val", "test")]
     print(f"  {len(coh):,} patients  train={tr}  val={va}  test={te}")
     print(f"  Ever-vaso: {coh['ever_vaso'].sum():,}  "
           f"Never-vaso: {(coh['ever_vaso']==0).sum():,}")
 
-    print("[3/7] Split counts")
+    plog.checkpoint("Split counts")
     write_split_counts(coh)
 
-    print("[4/7] Baseline table 1")
+    plog.checkpoint("Baseline table 1")
     write_baseline_table1(coh)
 
-    print("[5/7] Feature at initiation")
-    # Exclude patients whose vasopressin started before NE: for them the first
-    # 0→1 action_vaso transition on the grid occurs at t=0, which reflects NE-start
-    # physiology rather than true vasopressin-initiation state.
-    _prior_vaso_ids_02 = (
-        set(coh.loc[coh["vaso_before_traj"] == 1, "stay_id"])
-        if "vaso_before_traj" in coh.columns else set()
-    )
-    feat_ne_first = feat[~feat["stay_id"].isin(_prior_vaso_ids_02)].copy() if _prior_vaso_ids_02 else feat
+    plog.checkpoint("Feature at initiation")
+    if AT_INIT_INCLUDE_SIMULTANEOUS_VASO:
+        # Keep patients who started vasopressin together with NE -- they contribute
+        # time_hour = 0, the fastest real decisions. See the constant's note.
+        _coh_init, feat_ne_first = coh_raw, feat_at_init
+        if MAX_VASO_LEAD_HOURS is not None and "vaso_to_ne_hours" in _coh_init.columns:
+            _lead = pd.to_numeric(_coh_init["vaso_to_ne_hours"], errors="coerce")
+            _too_early = set(_coh_init.loc[_lead > MAX_VASO_LEAD_HOURS, "stay_id"])
+            if _too_early:
+                print(f"  Dropping {len(_too_early)} patients whose vasopressin preceded NE by "
+                      f">{MAX_VASO_LEAD_HOURS} h (genuinely prior, not simultaneous)")
+                _coh_init = _coh_init[~_coh_init["stay_id"].isin(_too_early)].copy()
+                feat_ne_first = feat_ne_first[~feat_ne_first["stay_id"].isin(_too_early)].copy()
+        _n_sim = int(feat_at_init["stay_id"].nunique() - feat["stay_id"].nunique())
+        print(f"  Including {_n_sim} simultaneous vasopressin+NE starts in the at-initiation stats")
+    else:
+        # Exclude patients whose vasopressin started before NE: for them the first
+        # 0→1 action_vaso transition on the grid occurs at t=0, which reflects NE-start
+        # physiology rather than true vasopressin-initiation state.
+        _prior_vaso_ids_02 = (
+            set(coh.loc[coh["vaso_before_traj"] == 1, "stay_id"])
+            if "vaso_before_traj" in coh.columns else set()
+        )
+        _coh_init = coh
+        feat_ne_first = feat[~feat["stay_id"].isin(_prior_vaso_ids_02)].copy() if _prior_vaso_ids_02 else feat
     write_feature_at_initiation(feat_ne_first)
 
-    print("[6/7] Feature at initiation, by ICU type / by hospital")
-    write_feature_at_initiation_by_group(coh, feat_ne_first)
-    write_initiation_profile_by_icu(coh, feat_ne_first)
+    plog.checkpoint("Feature at initiation, by ICU type / by hospital")
+    write_feature_at_initiation_by_group(_coh_init, feat_ne_first)
+    write_initiation_profile_by_icu(_coh_init, feat_ne_first)
 
-    print("[7/7] Cohort tables (Table 1 / 2 / 3 aggregates)")
+    plog.checkpoint("Cohort tables (Table 1 / 2 / 3 aggregates)")
     write_cohort_tables(coh_raw, feat_raw)
+
+    # SUPPLEMENT: deliberately uses the unwindowed frames, so the secular trend covers
+    # every year the extract captured even though the main analysis above does not.
+    # Because it ignores the window, it is byte-identical in the main and _allyears runs;
+    # writing it only in the main run keeps step 10 reading from one place and keeps the
+    # _allyears tree free of a file that would invite the reader to think it differs.
+    if WINDOW == "main":
+        plog.checkpoint(f"Secular trend by year (SUPPLEMENT - all years, not just {YEAR_LABEL})")
+        write_secular_trend_by_year(coh_all_years, feat_all_years)
+    else:
+        plog.checkpoint("Secular trend by year - SKIPPED (identical to the main-window "
+                        "run, which owns this file)")
 
     write_readme()
 
@@ -1073,7 +1438,7 @@ def main():
     _cur["initiation_snapshot"] = SNAPSHOT
     _mk.write_text(_json.dumps(_cur, indent=2), encoding="utf-8")
 
-    print(f"\nDone. Outputs in {OUTPUT_DIR}:")
+    plog.finish(f"outputs in {OUTPUT_DIR}")
     for f in sorted(OUTPUT_DIR.iterdir()):
         size_kb = f.stat().st_size / 1024
         print(f"  {f.name:<40} {size_kb:>6.1f} KB")

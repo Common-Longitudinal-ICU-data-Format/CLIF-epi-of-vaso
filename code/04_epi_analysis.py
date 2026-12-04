@@ -14,16 +14,27 @@ Writes (site-specific, aggregate-only data leaves the site):
 
 GLM / ICU-type variation models → run 05_site_variation_analysis.py separately.
 
-Analyses:
+Analyses, in the order they run (each one is a checkpoint in the console log):
+  0.5  Prior-vasopressin group: vaso-first vs NE-first-then-vaso vs never-vaso, NE/infection
+       timing histogram, and a local-only PHI swimlane
+  0    Cumulative incidence of vasopressin initiation by pre-vaso NEE bin
   1    KM survival curves by max NEE dose bin (0, 0.1, 0.2, 0.3, 0.5, 0.7, 1.0 μg/kg/min)
   1.5  KM survival curves: ever-vasopressin vs never-vasopressin
-  2    NEE dose vs vasopressin use — raw scatter, hexbin [A], binned proportion [B]
-  3    Love plot: who gets vasopressin? SMD for baseline + trajectory features
-  3.5  Feature trajectories centered on first vasopressin hour (vs never-vaso anchor)
+  2    NEE dose vs vasopressin use — binned proportion [B], hexbin [A], annotated [B_annotated],
+       stratified by location [B_stratified], stacked by vaso state [C]
+  2_D  NEE component drugs before vasopressin: stacked bar, per-drug dose contribution by hour
+       and by NEE bin, pressor counts / combinations / doses, enrichment by hospital and ICU
+       type, mortality comparison, strategy logistic regression, PSM and survival
+  3    Boxplots of feature distributions by NEE bin × vaso status
+  3_TOD Features at vasopressin initiation by time of day
   4a   Distribution of time-to-vasopressin initiation
-  4b   NEE dose at vasopressin initiation (violin)
-  4c   Heatmap: patient × hour, colored by NEE, sorted by initiation time
   4d   Waiting time: hours above NEE/lactate/MAP thresholds before vasopressin
+  4d_tod KM survival by time-of-day of vasopressin initiation
+  5    Why start at low NEE? Patient profile [A/B/C], rate of change before initiation by
+       quartile [D], time of day vs SOFA at initiation [E]
+  dwell_time  How long clinicians hold each NE dose before changing it, and its MAP correlation
+
+Then one final block writes the 15 federated-safe aggregate CSVs that 07/09/12 read.
 
 Usage:
     uv run python code/04_epi_analysis.py                         # runs both sepsis3 and rhee
@@ -38,6 +49,12 @@ from pathlib import Path
 
 import matplotlib
 from scipy import stats as scipy_stats
+
+if str(Path(__file__).parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).parent))
+import year_window as _yw
+import analysis_variants as _av
+import pipeline_log as plog
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
@@ -72,6 +89,7 @@ _ap.add_argument("--site",   default=None,
 _ap.add_argument("--cohort", default="both",
                  choices=["sepsis3", "rhee", "rhee_clifpy", "both"],
                  help="Which cohort to analyse; 'both' (default) runs all three")
+_av.add_window_arg(_ap)
 _args, _passthrough_args = _ap.parse_known_args()
 
 if _args.cohort == "both":
@@ -80,6 +98,7 @@ if _args.cohort == "both":
         _cmd = [sys.executable, __file__, "--cohort", _c]
         if _args.site:
             _cmd += ["--site", _args.site]
+        _cmd += ["--window", _args.window]
         _cmd += _passthrough_args
         print(f"[04_epi_analysis] $ {' '.join(_cmd)}", flush=True)
         _result = subprocess.run(_cmd)
@@ -96,7 +115,10 @@ if _args.cohort == "both":
     _site_name = _args.site if _args.site else getattr(_cfg_mod, "SITE_NAME", "UCMC")
     _out_root  = Path(getattr(_cfg_mod, "OUTPUT_ROOT", "."))
     _pl_dir    = _out_root / "output" / f"patient_level_data_{_site_name}"
-    _cc_dir    = _out_root / "output" / f"upload_to_box_{_site_name}" / "plots"
+    # The combined KM sits above the cohort level (it overlays all three cohorts), so it
+    # gets the window tag in its folder name rather than a cohort directory of its own.
+    _cc_dir    = (_out_root / "output" / f"upload_to_box_{_site_name}"
+                  / f"plots{_av.file_suffix(_args.window)}")
     _cc_dir.mkdir(parents=True, exist_ok=True)
 
     import matplotlib; matplotlib.use("Agg")
@@ -134,6 +156,9 @@ if _args.cohort == "both":
             print(f"  Skipping {_cn}: {_cfile} not found")
             continue
         _coh  = _pd_km.read_parquet(_cfile)
+        # Same main-analysis year window as everything else (see code/year_window.py).
+        _ymin_km, _ymax_km = _av.window_bounds(_args.window, _cfg_mod)
+        _coh = _yw.apply_window(_coh, _ymin_km, _ymax_km, site=f"{_site_name}/{_cn}")[0]
         _feat = _feat_both[_feat_both["stay_id"].isin(set(_coh["stay_id"]))].copy()
 
         _pat_km = _feat.groupby("stay_id").agg(
@@ -213,12 +238,43 @@ COHORT_NAME = _args.cohort
 OUTPUT_ROOT = Path(getattr(_cfg, "OUTPUT_ROOT", "."))
 
 PATIENT_LEVEL_DIR = OUTPUT_ROOT / "output" / f"patient_level_data_{SITE_NAME}"
-OUT_DIR  = OUTPUT_ROOT / "output" / f"upload_to_box_{SITE_NAME}" / COHORT_NAME / "epi_analysis"
+
+# Year window for this run (config/config.py, code/year_window.py, code/analysis_variants.py).
+# The extract keeps every year; this is where the figures in this script are restricted,
+# matching 02's tables and 05's hazard models for the SAME --window value.
+#   --window main  the config window (2019-2025)   -> <cohort>/
+#   --window all   no restriction at all           -> <cohort>_allyears/
+WINDOW = _args.window
+YEAR_MIN, YEAR_MAX = _av.window_bounds(WINDOW, _cfg)
+COHORT_DIR = _av.cohort_dir_name(COHORT_NAME, WINDOW)
+
+OUT_DIR  = OUTPUT_ROOT / "output" / f"upload_to_box_{SITE_NAME}" / COHORT_DIR / "epi_analysis"
 PLOT_DIR = OUT_DIR.parent / "plots"          # all figures for this site/cohort
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 PLOT_DIR.mkdir(parents=True, exist_ok=True)
 
 SITE_LOWER = SITE_NAME.lower()
+
+# Checkpoints: this script is one long top-level sequence of analyses, so a failure gives a
+# module-level traceback whose line number alone does not say which analysis was running.
+# install_crash_reporter() appends the last checkpoint reached; the counter below is the
+# number of checkpoints on the normal path (blocks that skip themselves make it read low).
+plog.configure("04", total=26)
+plog.install_crash_reporter()
+plog.banner(
+    f"04_epi_analysis.py - {SITE_NAME} / {COHORT_NAME} / window={WINDOW}",
+    site=SITE_NAME, cohort=COHORT_NAME,
+    window=f"{WINDOW} ({_av.window_label(WINDOW, _cfg)})",
+    input=PATIENT_LEVEL_DIR, tables=OUT_DIR, figures=PLOT_DIR,
+)
+if plog.require_inputs(**{
+    f"cohort_{COHORT_NAME}.parquet": PATIENT_LEVEL_DIR / f"cohort_{COHORT_NAME}.parquet",
+    "features.parquet":              PATIENT_LEVEL_DIR / "features.parquet",
+}):
+    raise SystemExit(
+        f"ERROR: 04 needs 01's output for {SITE_NAME}. Run 01_clif_extract.py (or "
+        f"01b_mimic_extract.py) first, then check OUTPUT_ROOT / SITE_NAME in config/config.py."
+    )
 
 # Clip NEE at this value for visualizations (true max is a data artefact ~5001)
 NEE_PLOT_CAP = 5.0
@@ -244,11 +300,19 @@ PALETTE = ["#4e79a7", "#f28e2b", "#e15759", "#76b7b2",
            "#59a14f", "#edc948", "#b07aa1"]
 
 # ── load data ─────────────────────────────────────────────────────────────────
-print(f"Loading data (cohort={COHORT_NAME}, site={SITE_NAME})...")
+plog.checkpoint(f"Loading patient-level data (cohort={COHORT_NAME}, site={SITE_NAME})")
 cohort   = pd.read_parquet(PATIENT_LEVEL_DIR / f"cohort_{COHORT_NAME}.parquet")
 features = pd.read_parquet(PATIENT_LEVEL_DIR / "features.parquet")
 # Filter features to this cohort's patients
 features = features[features["stay_id"].isin(set(cohort["stay_id"]))].copy()
+cohort, features, _, _ = _yw.filter_cohort_and_features(
+    cohort, features, YEAR_MIN, YEAR_MAX, site=SITE_NAME
+)
+if cohort.empty:
+    raise SystemExit(
+        f"ERROR: no {COHORT_NAME} patients at {SITE_NAME} fall inside the analysis year "
+        f"window {_av.window_label(WINDOW, _cfg)} (config/config.py)."
+    )
 print(f"  {len(cohort):,} patients, {len(features):,} patient-hours")
 
 # traj_hours: UCMC clif_extract computes it; MIMIC stores trajectory_start/end instead
@@ -265,6 +329,8 @@ if "traj_hours" not in cohort.columns:
                     .rename("traj_hours").reset_index(),
             on="stay_id", how="left",
         )
+
+plog.checkpoint("Patient-level summaries (ever/never-vaso, prior-vaso group, mortality)")
 
 # ── patient-level summaries ───────────────────────────────────────────────────
 pat = features.groupby("stay_id").agg(
@@ -563,7 +629,7 @@ def _add_risk_table(ax_risk, group_risk, tick_times, xlim):
 # =============================================================================
 # Analysis 0.5: Who receives vasopressin before NE start?
 # =============================================================================
-print("\nAnalysis 0.5: Prior-vasopressin group characterization...")
+plog.checkpoint("Analysis 0.5: Prior-vasopressin group characterization")
 
 # ── Assign vasopressin timing group ──────────────────────────────────────────
 if "vaso_before_traj" in pat.columns:
@@ -847,7 +913,7 @@ print("  Saved analysis0.5")
 # =============================================================================
 # Analysis 0: Cumulative incidence of vasopressin initiation by pre-vaso NEE bin
 # =============================================================================
-print("\nAnalysis 0: Time-to-vasopressin initiation by pre-vaso NEE bin...")
+plog.checkpoint("Analysis 0: Time-to-vasopressin initiation by pre-vaso NEE bin")
 
 # Event time  = first_vaso_hour for initiators
 # Censor time = traj_hours for never-vaso patients
@@ -909,7 +975,7 @@ print("  Saved analysis0")
 # =============================================================================
 # Analysis 1: Kaplan–Meier by max NEE dose bin
 # =============================================================================
-print("\nAnalysis 1: KM by pre-vaso NEE dose bin...")
+plog.checkpoint("Analysis 1: KM by pre-vaso NEE dose bin")
 
 _km1_groups = [(grp, pat[pat["pre_vaso_nee_group"] == grp]) for grp in NEE_BIN_LABELS
                if len(pat[pat["pre_vaso_nee_group"] == grp]) >= 5]
@@ -951,7 +1017,7 @@ print("  Saved analysis1")
 # =============================================================================
 # Analysis 1.5: Kaplan–Meier ever-vaso vs never-vaso
 # =============================================================================
-print("Analysis 1.5: KM ever-vaso vs never-vaso...")
+plog.checkpoint("Analysis 1.5: KM ever-vaso vs never-vaso")
 
 fig, (ax, ax_risk) = plt.subplots(
     2, 1, figsize=(9, 7),
@@ -997,7 +1063,7 @@ print("  Saved analysis1_5")
 # =============================================================================
 # Analysis 2: NEE dose vs vasopressin use
 # =============================================================================
-print("Analysis 2: NEE dose vs vaso use...")
+plog.checkpoint("Analysis 2: NEE dose vs vaso use")
 
 scat = features[["nee", "action_vaso"]].copy()
 scat["nee_clipped"] = scat["nee"].clip(upper=NEE_PLOT_CAP)
@@ -1038,7 +1104,7 @@ plt.close(fig)
 print("  Saved analysis2_B")
 
 # ── 2A: proportion of patients ever on vasopressin by pre-vaso max NEE bin ───
-print("Analysis 2A: proportion of patients ever on vasopressin by NEE bin...")
+plog.checkpoint("Analysis 2A: proportion ever on vasopressin by NEE bin")
 _pat_2a = (
     pat.groupby("pre_vaso_nee_group", observed=True, sort=True)
     .agg(n_total=("stay_id", "count"), n_vaso=("ever_vaso", "sum"))
@@ -1083,7 +1149,7 @@ plt.close(fig)
 print("  Saved analysis2_A")
 
 # ── 2B_annotated: same as 2B with obs count annotated on each point ──────────
-print("Analysis 2B_annotated: annotating n obs on 2B plot...")
+plog.checkpoint("Analysis 2B_annotated: annotating n obs on the 2B plot")
 fig, ax = plt.subplots(figsize=(11, 5))
 ax.errorbar(
     binned["x"], binned["prop"],
@@ -1112,7 +1178,7 @@ plt.close(fig)
 print("  Saved analysis2_B_annotated")
 
 # ── 2B_stratified: proportion on vaso by NEE bin, coloured by location ───────
-print("Analysis 2B_stratified: proportion on vaso by NEE, stratified by location...")
+plog.checkpoint("Analysis 2B_stratified: proportion on vaso by NEE, by location")
 
 # Requires location_type / location_category in cohort
 _loc_col = None
@@ -1172,7 +1238,7 @@ else:
     print("  Skipped analysis2B_stratified (location_type/location_category not in cohort)")
 
 # ── C: Stacked bar — patient-hours by NEE × vasopressin state ─────────────────
-print("Analysis 2_C: Stacked bar by NEE bin and vaso state...")
+plog.checkpoint("Analysis 2_C: stacked bar by NEE bin and vaso state")
 
 # Hour-level classification (based on this hour's state, not overall patient fate):
 #   never_on  — action_vaso == 0 AND never been on vaso yet (cummax == 0) → grey
@@ -1242,7 +1308,7 @@ print("  Saved analysis2_C")
 #   each drug by hour BEFORE vasopressin initiation (vaso patients only).
 #   X-axis = hour relative to vaso start (negative), y-axis = proportion.
 # =============================================================================
-print("Analysis 2_D: NEE component drugs pre-vaso stacked bar...")
+plog.checkpoint("Analysis 2_D: NEE component drugs pre-vaso stacked bar")
 
 _COMP_COLS = ["norepinephrine", "epinephrine", "phenylephrine", "dopamine", "angiotensin ii"]
 _COMP_LABELS = ["Norepinephrine", "Epinephrine", "Phenylephrine", "Dopamine", "Angiotensin II"]
@@ -1250,6 +1316,90 @@ _COMP_COLORS = [PALETTE[0], PALETTE[2], PALETTE[1], PALETTE[3], PALETTE[4]]
 
 # Check which component columns exist in features
 _comp_avail = [c for c in _COMP_COLS if c in features.columns]
+
+# ── Pressor strategy x vasopressin receipt x outcome crosstab ─────────────────
+# One row per (vasopressin received, survived/died, mutually exclusive pressor
+# combination). The combination is defined over each patient's pre-vasopressin window --
+# the hours before their first vasopressin hour, or the whole trajectory for patients who
+# never received it -- so the same categories apply to both groups. A patient falls in
+# exactly one combination, so the four blocks partition every NE-initiating patient.
+_PS_MIN_CELL = 11
+# Dose-floor variants of the same crosstab. None keeps every NE initiator; a float keeps only
+# patients whose PEAK NEE during the pre-vasopressin window exceeded that value -- i.e. whose
+# shock was severe enough to reach that dose before the vasopressin decision was made. The
+# peak is taken over the pre-vasopressin window, not the whole trajectory, because post-
+# vasopressin NEE is itself affected by vasopressin and so cannot define pre-decision
+# severity. A patient started on vasopressin in their first hour has no pre-vasopressin
+# window and therefore cannot clear any floor; such patients drop out of the restricted
+# variants by construction.
+_PS_DOSE_VARIANTS = [(None, "pressor_strategy_outcome_crosstab.csv"),
+                     (0.15, "pressor_strategy_outcome_crosstab_nee015.csv")]
+_ps_vcol = "vaso_dose" if "vaso_dose" in features.columns else None
+if _ps_vcol and _comp_avail and "hospital_death" in pat.columns:
+    _ps_cols = ["stay_id", "time_hour", _ps_vcol] + _comp_avail
+    _ps_has_nee = "nee" in features.columns
+    if _ps_has_nee:
+        _ps_cols = _ps_cols + ["nee"]
+    _ps_f = features[_ps_cols].copy()
+    _ps_first = _ps_f.loc[_ps_f[_ps_vcol] > 0].groupby("stay_id")["time_hour"].min()
+    _ps_f["_vstart"] = _ps_f["stay_id"].map(_ps_first)
+    _ps_pre = _ps_f[_ps_f["_vstart"].isna() | (_ps_f["time_hour"] < _ps_f["_vstart"])]
+
+    _ps_used = _ps_pre.groupby("stay_id")[_comp_avail].max() > 0
+    _ps_peak = _ps_pre.groupby("stay_id")["nee"].max() if _ps_has_nee else None
+    _ps_non_ne = [c for c in _comp_avail if c != "norepinephrine"]
+    _ps_k = _ps_used[_ps_non_ne].sum(axis=1) if _ps_non_ne else 0
+
+    def _ps_label(sid):
+        k = int(_ps_k.loc[sid]) if _ps_non_ne else 0
+        if k == 0:
+            return "NE only"
+        if k == 1:
+            drug = next(c for c in _ps_non_ne if bool(_ps_used.loc[sid, c]))
+            return f"NE + {drug}"
+        return "NE + >=2 others"
+
+    _ps_cat = pd.Series({sid: _ps_label(sid) for sid in _ps_used.index}, name="combination")
+    _ps_base = (pat[["stay_id", "ever_vaso", "hospital_death"]]
+                .merge(_ps_cat.rename_axis("stay_id").reset_index(), on="stay_id", how="left"))
+    _ps_base["combination"] = _ps_base["combination"].fillna("NE only")
+    _ps_base["vaso_group"] = np.where(_ps_base["ever_vaso"] == 1, "vasopressin", "no_vasopressin")
+    _ps_base["outcome"] = np.where(_ps_base["hospital_death"] == 1, "died", "survived")
+
+    for _ps_floor, _ps_fname in _PS_DOSE_VARIANTS:
+        if _ps_floor is not None and not _ps_has_nee:
+            print(f"  SKIP {_ps_fname}: features has no nee column")
+            continue
+        if _ps_floor is None:
+            _ps = _ps_base
+        else:
+            _ps_ok = set(_ps_peak.index[_ps_peak > _ps_floor])
+            _ps = _ps_base[_ps_base["stay_id"].isin(_ps_ok)]
+        _ps_total = len(_ps)
+        if _ps_total == 0:
+            print(f"  SKIP {_ps_fname}: no patients above the dose floor")
+            continue
+        _ps_rows = []
+        for (_vg, _oc, _cb), _g in _ps.groupby(["vaso_group", "outcome", "combination"]):
+            _n = len(_g)
+            _ps_rows.append({
+                "vaso_group": _vg, "outcome": _oc, "combination": _cb,
+                "n_patients": _n if _n >= _PS_MIN_CELL else None,
+                "n_suppressed": None if _n >= _PS_MIN_CELL else 1,
+                "pct_of_all": round(100 * _n / _ps_total, 2) if _n >= _PS_MIN_CELL and _ps_total else None,
+                "n_all_ne_initiating": _ps_total,
+                "nee_floor": _ps_floor,
+            })
+        pd.DataFrame(_ps_rows).sort_values(["vaso_group", "outcome", "combination"]).to_csv(
+            OUT_DIR / _ps_fname, index=False)
+        _ps_kept = sum(1 for r in _ps_rows if r["n_patients"] is not None)
+        _ps_desc = "all NE initiators" if _ps_floor is None else f"peak pre-vaso NEE > {_ps_floor}"
+        print(f"  Saved {_ps_fname} "
+              f"({_ps_kept} of {len(_ps_rows)} cells >= {_PS_MIN_CELL}; "
+              f"{_ps_total:,} patients; {_ps_desc})")
+else:
+    print("  SKIP pressor_strategy_outcome_crosstab.csv: need vaso_dose, pressor components "
+          "and hospital_death")
 _comp_labels_avail = [_COMP_LABELS[_COMP_COLS.index(c)] for c in _comp_avail]
 _comp_colors_avail = [_COMP_COLORS[_COMP_COLS.index(c)] for c in _comp_avail]
 
@@ -1306,7 +1456,7 @@ if _comp_avail and len(ever_vaso_ids) > 0:
         print("  Saved analysis2D_nee_components_prevaso")
 
         # ── 2D_dose: mean NEE-equivalent contribution by rel_hour (same x-axis) ─
-        print("Analysis 2D_dose: mean NEE-equivalent contribution vs rel_hour...")
+        plog.checkpoint("Analysis 2D_dose: mean NEE-equivalent contribution vs rel_hour")
         _dose_time_rows = []
         for _rh in range(-_WINDOW_PRE, 0):
             _s = _pre[_pre["rel_hour"] == _rh]
@@ -1358,7 +1508,8 @@ if _comp_avail and len(ever_vaso_ids) > 0:
             # vaso start). "Distinct pressor count" = how many of _comp_avail
             # (including NE itself) a patient was ever dosed on (>0) at any
             # hour in that window, not necessarily concurrently.
-            print("Analysis 2D_pressor_summary: pressor count & dose before vaso...")
+            plog.checkpoint("Analysis 2D_pressor_summary: pressor count, dose, "
+                            "enrichment, mortality, PSM and survival before vaso")
             _MIN_CELL = 11  # suppress cells derived from fewer than this many patients/patient-hours
             _full_pre = _fv[_fv["rel_hour"] < 0]
             if len(_full_pre) > 0:
@@ -1848,7 +1999,7 @@ else:
     print("  Skipped analysis2D (NEE component columns not in features)")
 
 # ── 2D_dose_by_nee / 2D_prop_by_nee: drug mix by NEE dose bin (all hours) ────
-print("Analysis 2D by NEE dose bin: dose contribution and proportion per bin...")
+plog.checkpoint("Analysis 2D by NEE dose bin: dose contribution and proportion per bin")
 if _comp_avail:
     _feat_all_d = features[["nee"] + _comp_avail].copy()
     _feat_all_d["nee_clipped"] = _feat_all_d["nee"].clip(upper=NEE_PLOT_CAP)
@@ -1936,7 +2087,7 @@ else:
 # (n_total) + count of patients with drug > 0 (n_<drug>) at that hour.
 # Including vasopressin (action_vaso column, any dose > 0).
 # Coordinating site pools by summing counts across sites — no weighting needed.
-print("Aggregate: pressor_counts_full_traj.csv...")
+plog.checkpoint("Aggregate: pressor_counts_full_traj.csv")
 if _comp_avail:
     _VASO_COL = "action_vaso"
     _has_vaso_col = _VASO_COL in features.columns
@@ -1968,7 +2119,7 @@ else:
 # Analysis 3: Boxplots — feature distributions by NEE bin × vaso status
 #   X-axis order per feature: <0.1 never, <0.1 ever, 0.1-0.2 never, 0.1-0.2 ever …
 # =============================================================================
-print("Analysis 3: Boxplots by NEE bin × vaso status...")
+plog.checkpoint("Analysis 3: boxplots by NEE bin × vaso status")
 
 from matplotlib.patches import Patch
 
@@ -2066,7 +2217,7 @@ print("  Saved analysis3")
 #   Continuous features: 2-D density heatmap, column-normalised per clock hour
 #   Binary features:     proportion bar chart per clock hour
 # =============================================================================
-print("Analysis 3_TOD: Features at vaso initiation by time of day...")
+plog.checkpoint("Analysis 3_TOD: features at vaso initiation by time of day")
 
 from statsmodels.nonparametric.smoothers_lowess import lowess as sm_lowess
 
@@ -2176,7 +2327,7 @@ print("  Saved analysis3_TOD")
 # =============================================================================
 # Analysis 4a: Distribution of time-to-vasopressin initiation
 # =============================================================================
-print("Analysis 4a: Time-to-vaso histogram...")
+plog.checkpoint("Analysis 4a: time-to-vaso histogram")
 
 vaso_timing = pat[~pat["stay_id"].isin(prior_vaso_ids) & (pat["ever_vaso"] == 1)]["first_vaso_hour"].dropna()
 med_h = vaso_timing.median()
@@ -2202,7 +2353,7 @@ print("  Saved analysis4a")
 # Analysis 4d: Waiting time — hours above thresholds before vasopressin
 #   Multiple NE/NEE thresholds; SOFA delta (6h before → at start); SOFA >5 hours
 # =============================================================================
-print("Analysis 4d: Waiting time before vaso (per-patient loop)...")
+plog.checkpoint("Analysis 4d: waiting time before vaso (per-patient loop)")
 
 vaso_pat_df = pat[pat["ever_vaso"] == 1].set_index("stay_id")
 feat_vaso_only = features[features["stay_id"].isin(ever_vaso_ids)].copy()
@@ -2365,7 +2516,7 @@ print("  Saved analysis4d")
 #   TOD bins: 4-hour chunks (midnight–4am, 4–8am, ..., 8pm–midnight)
 #   Population: vasopressin initiators only
 # =============================================================================
-print("Analysis 4d_tod: KM survival by TOD of vasopressin initiation...")
+plog.checkpoint("Analysis 4d_tod: KM survival by TOD of vasopressin initiation")
 
 TOD_BIN_EDGES  = [0, 4, 8, 12, 16, 20, 24]
 TOD_BIN_LABELS_KM = [
@@ -2419,7 +2570,7 @@ print("  Saved analysis4d_tod_km")
 #   5_C  Heatmap — rows = features, cols = Q1–Q4, color = row-z-scored median
 #        Annotated with actual medians; compact single-figure summary
 # =============================================================================
-print("Analysis 5_A/B/C: Patient profile by NEE dose at vasopressin initiation...")
+plog.checkpoint("Analysis 5_A/B/C: patient profile by NEE dose at vaso initiation")
 
 # ── build initiator-level dataset ─────────────────────────────────────────────
 initiators = pat[pat["ever_vaso"] == 1].copy()
@@ -2634,7 +2785,7 @@ print("  Saved analysis5_B")
 #   SOFA, lactate, MAP. Compare across Q1–Q4 to see if late initiators (Q4)
 #   were rapidly deteriorating.
 # =============================================================================
-print("Analysis 5_D: Rate of change in features before vaso initiation by quartile...")
+plog.checkpoint("Analysis 5_D: rate of change in features before vaso, by quartile")
 
 _RC_FEATURES = [
     ("sofa",    "SOFA score"),
@@ -2732,7 +2883,7 @@ if len(_slope_df) > 0:
 # =============================================================================
 # Analysis 5_E: Time of day of vasopressin initiation vs SOFA at initiation
 # =============================================================================
-print("Analysis 5_E: TOD of vaso initiation vs SOFA at initiation...")
+plog.checkpoint("Analysis 5_E: TOD of vaso initiation vs SOFA at initiation")
 
 _tod_sofa = pat[pat["ever_vaso"] == 1][["vaso_clock_hour", "sofa_at_init"]].dropna()
 if len(_tod_sofa) >= 10:
@@ -2771,7 +2922,7 @@ else:
 #   For each ever-vaso patient, identify consecutive "plateaus" at the same
 #   NE dose.  Measure dwell duration and MAP change over each plateau.
 # =============================================================================
-print("\nAnalysis dwell_time: how long do clinicians wait at each NE dose?")
+plog.checkpoint("Analysis dwell_time: how long clinicians wait at each NE dose")
 
 _DWELL_DOSE_COL = "norepinephrine" if "norepinephrine" in features.columns else None
 
@@ -2930,8 +3081,8 @@ print(f"\nAll figures written to: {PLOT_DIR}")
 # =============================================================================
 # Save aggregates — federated-safe CSVs + plot copies for upload_to_box_{SITE}
 # =============================================================================
-print("\nSaving aggregate CSVs...")
-AGG_DIR = OUTPUT_ROOT / "output" / f"upload_to_box_{SITE_NAME}" / COHORT_NAME / "epi_analysis"
+plog.checkpoint("Saving aggregate CSVs (15 federated-safe tables)")
+AGG_DIR = OUTPUT_ROOT / "output" / f"upload_to_box_{SITE_NAME}" / COHORT_DIR / "epi_analysis"
 AGG_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -2954,7 +3105,7 @@ for _grp in NEE_BIN_LABELS:
                           cif=1-_sf[_t], ci_lo=1-_cihi[_t], ci_hi=1-_cilo[_t],
                           n_at_risk=int(_nar[_t]), n_total=_n_total, n_events=_n_events))
 pd.DataFrame(_rows).to_csv(AGG_DIR / "km_cif_by_nee_bin.csv", index=False)
-print("  1/12 km_cif_by_nee_bin.csv")
+print("  1/15 km_cif_by_nee_bin.csv")
 
 # ── 2. km_survival_by_nee_bin.csv ────────────────────────────────────────────
 # Stratified by nee_t0_group (NEE-equivalent dose at t=0, the very first hour
@@ -2977,7 +3128,7 @@ for _grp in NEE_BIN_LABELS:
                           km_survival=_sf[_t], ci_lo=_cilo[_t], ci_hi=_cihi[_t],
                           n_at_risk=int(_nar[_t]), n_total=_n_total))
 pd.DataFrame(_rows).to_csv(AGG_DIR / "km_survival_by_nee_bin.csv", index=False)
-print("  2/12 km_survival_by_nee_bin.csv  [stratified by NEE at t=0]")
+print("  2/15 km_survival_by_nee_bin.csv  [stratified by NEE at t=0]")
 
 # ── 3. km_survival_ever_never_vaso.csv ───────────────────────────────────────
 # Stratified by hospital_vaso_category (hospital-level fraction of patients
@@ -3005,19 +3156,19 @@ for _cat in _HOSP_CAT_ORDER:
                           km_survival=_sf[_t], ci_lo=_cilo[_t], ci_hi=_cihi[_t],
                           n_at_risk=int(_nar[_t]), n_total=_n_total))
 pd.DataFrame(_rows).to_csv(AGG_DIR / "km_survival_ever_never_vaso.csv", index=False)
-print("  3/12 km_survival_ever_never_vaso.csv  [stratified by hospital_vaso_category]")
+print("  3/15 km_survival_ever_never_vaso.csv  [stratified by hospital_vaso_category]")
 
 # ── 4. nee_proportion_on_vaso.csv ────────────────────────────────────────────
 (binned[["x", "count", "prop", "ci_lo", "ci_hi"]]
  .rename(columns={"x": "nee_bin_mid", "count": "n_obs"})
  .to_csv(AGG_DIR / "nee_proportion_on_vaso.csv", index=False))
-print("  4/12 nee_proportion_on_vaso.csv")
+print("  4/15 nee_proportion_on_vaso.csv")
 
 # ── 5. nee_vaso_state_hours.csv ──────────────────────────────────────────────
 (binned_2c[["x", "total", "prop_never_on", "prop_on_vaso", "prop_came_off"]]
  .rename(columns={"x": "nee_bin_mid", "total": "n_total"})
  .to_csv(AGG_DIR / "nee_vaso_state_hours.csv", index=False))
-print("  5/12 nee_vaso_state_hours.csv")
+print("  5/15 nee_vaso_state_hours.csv")
 
 # ── 6. feature_dist_nee_vaso.csv ─────────────────────────────────────────────
 _rows = []
@@ -3035,7 +3186,7 @@ for _col, _label in BOX3_FEATURES:
                               median=_d.median(), q3=_d.quantile(0.75),
                               p95=_d.quantile(0.95)))
 pd.DataFrame(_rows).to_csv(AGG_DIR / "feature_dist_nee_vaso.csv", index=False)
-print("  6/12 feature_dist_nee_vaso.csv")
+print("  6/15 feature_dist_nee_vaso.csv")
 
 # ── 7. tod_init_features_binned.csv ──────────────────────────────────────────
 _rows = []
@@ -3048,7 +3199,7 @@ for _col, _label in TOD_FEATURES:
                           q1=_d.quantile(0.25), median=_d.median(),
                           q3=_d.quantile(0.75), mean=_d.mean()))
 pd.DataFrame(_rows).to_csv(AGG_DIR / "tod_init_features_binned.csv", index=False)
-print("  7/12 tod_init_features_binned.csv")
+print("  7/15 tod_init_features_binned.csv")
 
 # ── 8. tod_init_features_lowess.csv ──────────────────────────────────────────
 _rows = []
@@ -3065,7 +3216,7 @@ for _col, _label in TOD_FEATURES:
     except Exception:
         pass
 pd.DataFrame(_rows).to_csv(AGG_DIR / "tod_init_features_lowess.csv", index=False)
-print("  8/12 tod_init_features_lowess.csv")
+print("  8/15 tod_init_features_lowess.csv")
 
 # ── 9. time_to_vaso_hist.csv ─────────────────────────────────────────────────
 # Excludes prior-vaso patients: their vaso started before NE (before t=0 on the grid)
@@ -3084,7 +3235,7 @@ pd.DataFrame(dict(
     n_total_cohort=_n_total_cohort,
     n_never_vaso=_n_never_vaso,
 )).to_csv(AGG_DIR / "time_to_vaso_hist.csv", index=False)
-print("  9/12 time_to_vaso_hist.csv")
+print("  9/15 time_to_vaso_hist.csv")
 
 # ── 10. wait_time_histograms.csv ─────────────────────────────────────────────
 _wait_metric_cols = (
@@ -3113,7 +3264,7 @@ for _col in _wait_metric_cols:
         _rows.append(dict(metric=_col, hours=float(_edge), count=int(_cnt),
                           median=_med, mean=_d.mean()))
 pd.DataFrame(_rows).to_csv(AGG_DIR / "wait_time_histograms.csv", index=False)
-print("  10/12 wait_time_histograms.csv")
+print("  10/15 wait_time_histograms.csv")
 
 # ── 11. init_features_by_quartile.csv ────────────────────────────────────────
 _rows = []
@@ -3148,7 +3299,7 @@ for _col, _label in INIT_FEATURES:
             kw_p=_kw_p, mw_q1q4_p_bonf=_mw_bonf,
         ))
 pd.DataFrame(_rows).to_csv(AGG_DIR / "init_features_by_quartile.csv", index=False)
-print("  11/12 init_features_by_quartile.csv")
+print("  11/15 init_features_by_quartile.csv")
 
 # ── 12. init_features_by_nee_bin.csv ─────────────────────────────────────────
 _rows = []
@@ -3168,7 +3319,7 @@ for _col, _label in INIT_FEATURES:
             p95=_d.quantile(0.95),
         ))
 pd.DataFrame(_rows).to_csv(AGG_DIR / "init_features_by_nee_bin.csv", index=False)
-print("  12/14 init_features_by_nee_bin.csv")
+print("  12/15 init_features_by_nee_bin.csv")
 
 # ── 13. vasopressor_combinations.csv ─────────────────────────────────────────
 _DRUG_DEFS_13 = [
@@ -3223,7 +3374,7 @@ if _avail_drugs_13:
                 _row13[f"pct_combined_{_name2_13}"] = round(_nb13/_N13*100, 1) if _N13 else None
         _rows13.append(_row13)
     pd.DataFrame(_rows13).to_csv(AGG_DIR / "vasopressor_combinations.csv", index=False)
-    print("  13/14 vasopressor_combinations.csv")
+    print("  13/15 vasopressor_combinations.csv")
 
     # ── 13b. vaso_timing_summary.csv ─────────────────────────────────────────
     # Federated-safe aggregate: for vasopressin recipients, per-drug summary of
@@ -3302,21 +3453,21 @@ if _avail_drugs_13:
                     )
                 _n_vf13 = int((_ne_diff13 > 0).sum())
                 _n_sim13 = int((_ne_diff13 == 0).sum())
-                print(f"  13b vasopressin before NE: {_n_vf13:,} / {len(_ne_diff13):,} "
+                print(f"  14/15 vasopressin before NE: {_n_vf13:,} / {len(_ne_diff13):,} "
                       f"vasopressin recipients ({_n_vf13/len(_ne_diff13)*100:.1f}%)"
                       + (f"; {_n_sim13:,} simultaneous" if _n_sim13 else ""))
         else:
-            print("  13b NE timing rows skipped (first_vaso_time not in cohort)")
+            print("  14/15 NE timing rows skipped (first_vaso_time not in cohort)")
 
         if _timing_sum_rows:
             pd.DataFrame(_timing_sum_rows).to_csv(AGG_DIR / "vaso_timing_summary.csv", index=False)
-            print("  13b vaso_timing_summary.csv")
+            print("  14/15 vaso_timing_summary.csv")
         else:
-            print("  13b vaso_timing_summary empty — skipped")
+            print("  14/15 vaso_timing_summary empty — skipped")
     else:
-        print("  13b skipped vaso_timing_summary (no VASO feature column)")
+        print("  14/15 skipped vaso_timing_summary (no VASO feature column)")
 else:
-    print("  13/14 skipped vasopressor_combinations (no drug columns in features)")
+    print("  13/15 skipped vasopressor_combinations (no drug columns in features)")
 
 print(f"\nAggregate CSVs written to: {AGG_DIR}")
 
@@ -3426,3 +3577,4 @@ try:
 except Exception as _e15:
     print(f"  15/15 skipped log_nee_at_init_lm: {_e15}")
 
+plog.finish(f"tables in {AGG_DIR}, figures in {PLOT_DIR}")

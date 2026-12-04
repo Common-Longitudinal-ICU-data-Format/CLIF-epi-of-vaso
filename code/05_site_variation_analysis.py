@@ -14,14 +14,18 @@ The ONE site-specific GLM (person-hours, complementary log-log link):
 
   vaso_start ~ intercept + age_c + p_f_ratio_c + device_category (Room Air ref)
           + creatinine_c + rrt + platelet_c + bilirubin_c + gcs_c + ICU type
-          + rcs(NEE, 4) + rcs(time, 4)
+          + rcs(NEE, 4)
+
+  Hours since NE initiation (rcs(time, 4)) is NOT a covariate: INCLUDE_TIME_SPLINE is False,
+  so the baseline hourly hazard is constant over time on NE. Set it back to True to restore
+  the time spline (and with it the vs-time reference-patient figures).
 
   OUTCOME: the discrete-time hazard of INITIATING vasopressin. Rows are the hours from NE start up to and
   including the first vasopressin hour (hours before vasopressin starts); vaso_start = 1 only in that first
   vasopressin hour. Hours after vasopressin has started are not in the risk set.
   NEE is the PREVIOUS hour's NEE (0 at the first hour): the dose the clinician was looking at before acting.
   This also keeps the vasopressin contribution out of NEE, because the hour before the first vasopressin hour
-  contains none. Other covariates are last-observed values at the current hour. `time` is the hour (from NE start) being modelled.
+  contains none. Other covariates are last-observed values at the current hour.
 
   LINK: complementary log-log, log(-log(1 - h)) = eta, not logit. Because the outcome is a discrete-time
   hazard, cloglog makes this the grouped-time analogue of a Cox proportional-hazards model: exp(beta) is a
@@ -41,13 +45,14 @@ The ONE site-specific GLM (person-hours, complementary log-log link):
 Derived from that single fit (no additional models):
   - ICU-type effective intercepts  alpha_j = b0 + b_icu_j  (delta-method SE), and their
     within-site DL tau^2 / ICC / MHR across ICU types
-  - reference-patient P(vasopressin) vs. time and vs. NEE (per site, and by ICU type)
+  - reference-patient P(vasopressin) vs. NEE (per site, and by ICU type); the vs-time
+    figures are only produced when INCLUDE_TIME_SPLINE is True
   - per-covariate-group variance of the linear predictor (Nakagawa & Schielzeth);
     the site-level component (sigma2_site) needs other sites and is left at 0 here
 
 Other per-site outputs: location-transition heatmaps (overall and by outcome).
 
-Outputs: output/upload_to_box_<SITE>/<cohort>/
+Outputs: output/upload_to_box_<SITE>/<cohort>[_allyears]/models/<base|lactate>/
     site_variation_packet_<cohort>_<SITE>.json
     coefficient_table_<cohort>_<SITE>.csv
     ward_intercepts_<cohort>_<SITE>.csv           (ICU-type effective intercepts)
@@ -76,6 +81,15 @@ import matplotlib.lines as mlines
 import matplotlib.colors as mcolors
 import numpy as np
 import pandas as pd
+
+# cloglog GLMM via R/lme4 (optional). 05 is also imported by file path (08, and ad-hoc
+# scripts), in which case code/ is not on sys.path, so put it there before importing.
+if str(Path(__file__).parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).parent))
+import glmm_cloglog as _glmm_mod
+import year_window as _yw
+import analysis_variants as _av
+import pipeline_log as plog
 
 warnings.filterwarnings("ignore")
 
@@ -368,6 +382,8 @@ BASE_DIR = Path(__file__).parent.parent
 _ap = argparse.ArgumentParser(add_help=False)
 _ap.add_argument("--site",   default=None)
 _ap.add_argument("--cohort", default="both", choices=["sepsis3", "rhee", "rhee_clifpy", "both"])
+_av.add_window_arg(_ap)
+_av.add_model_arg(_ap, allow_both=True)
 _args, _ = _ap.parse_known_args()
 
 
@@ -393,27 +409,73 @@ LOGO_PAL    = getattr(_cfg, "LOGO_PALETTE", {})
 
 PATIENT_LEVEL_DIR = OUTPUT_ROOT / "output" / f"patient_level_data_{SITE_NAME}"
 
+# Year window for this run (config/config.py, code/year_window.py, code/analysis_variants.py).
+# Applied in run_for_cohort() right after the cohort parquet is read, so the GLM/GLMM is fit
+# on exactly the patients 02's tables describe FOR THE SAME --window value.
+WINDOW = _args.window
+YEAR_MIN, YEAR_MAX = _av.window_bounds(WINDOW, _cfg)
+
 _COHORT_LABELS = {"sepsis3": "Sepsis-3 (CMS)", "rhee": "Rhee/CDC ASE", "rhee_clifpy": "Rhee/CDC ASE (clifpy)"}
 
-# Reference patient for Approach 2 plots. SOFA components replace the
-# aggregate SOFA score (see fit_site_logistic) so NEE's mechanical overlap
-# with the cardiovascular SOFA axis is excluded; each reference value below
-# is a normal/mild-severity default for that organ axis.
-REF_AGE       = 60.0
-REF_NEE       = 0.3    # mcg/kg/min
+# Reference patient for Approach 2 plots. SOFA components replace the aggregate SOFA score
+# (see fit_site_logistic) so NEE's mechanical overlap with the cardiovascular SOFA axis is
+# excluded. Values are the median of each covariate AT THE VASOPRESSIN INITIATION HOUR among
+# patients who start vasopressin, pooled over the CLIF sites and weighted by initiator count
+# (n=4,486; see scratchpad/ref_at_init.py). This anchors the curves on the patient clinicians
+# actually treat rather than on a normal-physiology default, which sat far out in the sparse
+# tail of the data. Two consequences to keep in mind: the anchor is conditioned on the outcome,
+# so it describes the treated decision point, not the population at risk; and because it is a
+# much sicker patient, predicted probabilities are uniformly higher than under the old anchor.
+REF_AGE       = 65.0
+REF_NEE       = 0.163  # mcg/kg/min -- median previous-hour NEE at the initiation hour
 REF_TIME      = 5.0    # hours from NE start used as the fixed time in dose-varying plots
 
-REF_PF        = 300.0  # p/f ratio (mild/no ARDS)
-REF_DEVICE    = "Room Air"
-REF_CREATININE = 0.8   # mg/dL
-REF_RRT       = 0
-REF_PLATELET  = 200.0  # x10^3/uL
-REF_BILIRUBIN = 0.7    # mg/dL
-REF_GCS       = 15.0
+# Time since NE start (the hours-since-initiation spline) as a covariate. When False the
+# rcs(time, 4) basis is left out of the design matrix entirely, so the hourly hazard has no
+# baseline-hazard shape in time: every hour on NE carries the same baseline risk, and the
+# fit becomes the grouped-time analogue of an exponential (constant-hazard) survival model
+# rather than of a Cox model with an unspecified baseline. Knots are still computed and
+# stored in the packet so downstream readers (08) keep their expected keys; predictions,
+# plots and the variance decomposition all key off whether rcs_time_* is in col_names.
+INCLUDE_TIME_SPLINE = False
+
+REF_PF        = 205.0  # p/f ratio (moderate ARDS range)
+REF_DEVICE    = "IMV"   # modal device at initiation (82-94% of initiation hours)
+REF_CREATININE = 1.75  # mg/dL
+REF_RRT       = 0      # median; RRT prevalence at initiation is 8.6%
+REF_PLATELET  = 173.0  # x10^3/uL
+REF_BILIRUBIN = 0.9    # mg/dL
+REF_GCS       = 7.0
+# Serum lactate (mmol/L) as a time-varying covariate. This is the MODEL ARM axis: the
+# script is run once per arm (--model base | lactate | both) and the two arms write to
+# separate directories, so the paper can show what the covariate does instead of asserting it.
+#
+#   base     INCLUDE_LACTATE False  -- the pre-lactate specification, exactly
+#   lactate  INCLUDE_LACTATE True   -- "lactate" is appended to _CONT_COLS, so it is
+#            forward-filled, z-scored and carried into the design matrix (and therefore the
+#            GLMM) alongside the other SOFA-component covariates, and into predict_p.
+#
+# Lactate is not a SOFA component, so unlike the rest of _CONT_COLS it is not part of the
+# "SOFA components replace aggregate SOFA" decomposition; it is an additional marker of
+# tissue hypoperfusion that clinicians see when deciding to add a second vasopressor.
+# It is also a cohort-defining variable for Sepsis-3 and Rhee (both require lactate >= 2 at
+# entry), which truncates its lower tail in those cohorts -- the reason the no-lactate arm
+# is kept as a comparator rather than retired.
+#
+# Do not assign to this directly: call _set_model_arm(), which keeps the derived column
+# lists and the variance-attribution groups consistent with it.
+MODEL_ARM = _av.MODEL_DEFAULT
+INCLUDE_LACTATE = True
+# Median lactate at the vasopressin initiation hour, initiator-weighted across the CLIF
+# sites with patient-level data -- the same convention as every other REF_* value here.
+# Re-derived 2026-11-18 over the 2019-2025 window (UCMC 3.8 / NU 3.6 / RUSH 3.6, weighted
+# 3.67); the previous 4.5 predated the year restriction and matched no site.
+REF_LACTATE   = 3.7    # mmol/L
 
 # Continuous SOFA-component covariates (z-scored like age); device_category
 # is dummy-coded separately with REF_DEVICE as the reference level.
-_CONT_COLS = ["age", "p_f_ratio", "creatinine", "platelet", "bilirubin", "gcs"]
+_CONT_COLS_BASE = ["age", "p_f_ratio", "creatinine", "platelet", "bilirubin", "gcs"]
+_CONT_COLS = list(_CONT_COLS_BASE)      # rebuilt by _set_model_arm()
 _DEVICE_REF = REF_DEVICE
 # If this site has no (or too few) Room Air hours — e.g. MIMIC records a device only while
 # respiratory support is running — the reference device falls back to the first of these
@@ -447,8 +509,22 @@ _DEFAULT_COLORS = ["#4e79a7", "#e15759", "#59a14f", "#f28e2b", "#b07aa1", "#76b7
 MIN_ICU_N_PATIENTS = 30
 MIN_HOSPITAL_N_PATIENTS = 30
 
-# fit_site_logistic fits ~15 parameters (6 continuous SOFA-component covariates
-# + rrt + device dummies + 3 NEE-spline + 3 time-spline terms) with no
+# Minimum patients an individual ICU UNIT / hospital needs before its shrunken random
+# intercept is written into the shared folder (14_caterpillar_variation.py reads these).
+# Levels below it still contribute to the fit and to tau^2 -- only their own per-level row
+# is withheld.
+#
+# Deliberately LOWER than the two floors above, which govern whether a group gets its own
+# FIXED-effect estimate and so must be large enough to fit one. A random intercept needs no
+# such guarantee: a level with few patients is shrunk almost all the way to the mean, so it
+# is self-limiting rather than unstable. At 30 this floor was discarding most of the units
+# it was meant to protect (8 of 32 kept at UCMC, 26 of 96 at NU, 5 of 17 at RUSH), which
+# cost the caterpillar plots more than it bought. 10 keeps the disclosure guard on genuinely
+# tiny cells while letting the common units through.
+MIN_RE_LEVEL_N_PATIENTS = 10
+
+# fit_site_logistic fits ~12 parameters (6 continuous SOFA-component covariates
+# + rrt + device dummies + 3 NEE-spline terms, plus 3 more if the time spline is on) with no
 # separation guard. A group with few vaso_on=1 hours (or a rare device
 # category) can hit quasi-complete separation, inflating the intercept SE
 # into the thousands — MIN_ICU_N_PATIENTS/MIN_HOSPITAL_N_PATIENTS only gate on
@@ -596,7 +672,8 @@ def _rcs_knots(x: np.ndarray, df: int = 4) -> np.ndarray:
 # time (persistent ventilator/device settings). Forward-fill them here per
 # stay_id so they're usable as hourly time-varying covariates instead of
 # dropping nearly every hour with no fresh measurement.
-_LOCF_COLS = ["p_f_ratio", "creatinine", "platelet", "bilirubin", "gcs"]
+_LOCF_COLS_BASE = ["p_f_ratio", "creatinine", "platelet", "bilirubin", "gcs"]
+_LOCF_COLS = list(_LOCF_COLS_BASE)      # rebuilt by _set_model_arm()
 
 
 # NEE enters the model as the PREVIOUS hour's value (what the clinician could see; no vasopressin term yet).
@@ -677,7 +754,7 @@ def _build_design_matrix(
     """vaso_start ~ intercept + age_c + p_f_ratio_c + device_category + icu_type + creatinine_c
     + rrt + platelet_c + bilirubin_c + gcs_c
     + [binary comorbidities: cirrhosis, liver_nocirrh, cad, aortic_stenosis, carotid_stenosis]
-    + rcs(NEE,4) + rcs(time,4).
+    + rcs(NEE,4) [+ rcs(time,4) only when INCLUDE_TIME_SPLINE].
 
     icu_type dummies are included when df["icu_type"] is present; reference = _ICU_TYPE_REF ("MICU").
 
@@ -754,7 +831,9 @@ def _build_design_matrix(
                       f" — excluded from model")
 
     nee_cols  = [f"rcs_nee_{i}"  for i in range(nee_b.shape[1])]
-    time_cols = [f"rcs_time_{i}" for i in range(time_b.shape[1])]
+    # Hours since NE initiation: included only when INCLUDE_TIME_SPLINE is set (knots are
+    # still returned either way, so packet readers keep their keys).
+    time_cols = [f"rcs_time_{i}" for i in range(time_b.shape[1])] if INCLUDE_TIME_SPLINE else []
     col_names = (["intercept"] + [f"{c}_c" for c in _all_cont] + ["rrt"]
                  + present_bin_cols
                  + [f"device_{d}" for d in device_categories]
@@ -768,7 +847,8 @@ def _build_design_matrix(
         + [df[c].values.astype(np.float64) for c in present_bin_cols]
         + [device_cols[d] for d in device_categories]
         + [icu_cols[icu] for icu in icu_categories]
-        + [nee_b, time_b]
+        + [nee_b]
+        + ([time_b] if INCLUDE_TIME_SPLINE else [])
     ).astype(np.float64)
 
     return X, col_names, means, sds, nee_knots, time_knots, device_categories, present_bin_cols, icu_categories
@@ -826,7 +906,7 @@ def _filter_ph_for_outcome(ph: pd.DataFrame, outcome: str) -> pd.DataFrame:
 
 
 # ── Approach 1 & 2: Per-site discrete-time hazard GLM (cloglog) ───────────────
-_FIT_CACHE: dict = {}      # (cohort, site) -> statsmodels fit + design matrix, for run_site_diagnostics
+_FIT_CACHE: dict = {}      # (arm, cohort, site) -> statsmodels fit + design matrix, for run_site_diagnostics
 
 
 def fit_site_logistic(
@@ -873,7 +953,8 @@ def fit_site_logistic(
     Y = df["vaso_on"].values.astype(np.float64)
 
     fit = fit_cloglog(Y, X, maxiter=200, col_names=col_names)
-    _FIT_CACHE[(cohort_label, site)] = {"fit": fit, "X": X, "Y": Y, "col_names": col_names, "df": df}
+    _FIT_CACHE[(MODEL_ARM, cohort_label, site)] = {
+        "fit": fit, "X": X, "Y": Y, "col_names": col_names, "df": df}
 
     # exp(beta) under cloglog is a hazard ratio (ratio of hourly initiation hazards),
     # not an odds ratio — the key is named "hr" so downstream readers cannot mislabel it.
@@ -948,6 +1029,16 @@ def fit_site_logistic(
         "icu_absorbed":      icu_absorbed,
         "diagnostics":       _diag,
     }
+    # Stamp the reference patient into the model. Changing any REF_* constant makes the
+    # intercepts, reference-patient curves and P_ref of a freshly fit site incomparable with a
+    # packet fit before the change, and nothing else in the packet reveals that. 08 refuses to
+    # pool packets whose stamps disagree (or that have none) rather than quietly mixing them.
+    result["reference_patient"] = {
+        "age": REF_AGE, "p_f_ratio": REF_PF, "creatinine": REF_CREATININE, "rrt": REF_RRT,
+        "platelet": REF_PLATELET, "bilirubin": REF_BILIRUBIN, "gcs": REF_GCS,
+        "device_category": REF_DEVICE, "nee": REF_NEE, "time": REF_TIME,
+        **({"lactate": REF_LACTATE} if INCLUDE_LACTATE else {}),
+    }
     result["ref_patient_p_t5"] = float(predict_p(result, REF_AGE, REF_NEE, REF_TIME).item())
     return result
 
@@ -956,6 +1047,7 @@ def predict_p(
     model: dict, ages, nees, times,
     p_f_ratio=REF_PF, device_category=REF_DEVICE, creatinine=REF_CREATININE,
     rrt=REF_RRT, platelet=REF_PLATELET, bilirubin=REF_BILIRUBIN, gcs=REF_GCS,
+    lactate=REF_LACTATE,
     bin_vals: dict = None,
 ) -> np.ndarray:
     """Vectorized P(vaso_on) prediction from a fitted model dict. Component
@@ -968,6 +1060,7 @@ def predict_p(
     arrs = {
         "age": ages, "p_f_ratio": p_f_ratio, "creatinine": creatinine,
         "platelet": platelet, "bilirubin": bilirubin, "gcs": gcs,
+        "lactate": lactate,
         "nee": nees, "time": times, "rrt": rrt,
     }
     arrs = {k: np.atleast_1d(np.asarray(v, dtype=float)) for k, v in arrs.items()}
@@ -977,7 +1070,10 @@ def predict_p(
 
     means, sds, coef = model["means"], model["sds"], model["coefficients"]
     nee_b  = _rcs_basis(arrs["nee"],  np.array(model["nee_knots"]))
-    time_b = _rcs_basis(arrs["time"], np.array(model["time_knots"]))
+    # No time basis when the hours-since-initiation spline is out of the model: the
+    # `times` argument is then accepted and ignored (predictions are flat in time).
+    _has_time = "rcs_time_0" in coef
+    time_b = _rcs_basis(arrs["time"], np.array(model["time_knots"])) if _has_time else None
 
     lp = np.full(n, coef["intercept"]["beta"])
     for c in _CONT_COLS:
@@ -995,8 +1091,9 @@ def predict_p(
             lp += coef[col]["beta"] * (device_arr == d).astype(float)
     for i in range(nee_b.shape[1]):
         lp += coef[f"rcs_nee_{i}"]["beta"]  * nee_b[:, i]
-    for i in range(time_b.shape[1]):
-        lp += coef[f"rcs_time_{i}"]["beta"] * time_b[:, i]
+    if _has_time:
+        for i in range(time_b.shape[1]):
+            lp += coef[f"rcs_time_{i}"]["beta"] * time_b[:, i]
 
     return inv_link(lp)
 
@@ -1008,6 +1105,7 @@ def predict_p_structural(
     p_f_ratio=REF_PF, device_category=REF_DEVICE,
     creatinine=REF_CREATININE, rrt=REF_RRT,
     platelet=REF_PLATELET, bilirubin=REF_BILIRUBIN, gcs=REF_GCS,
+    lactate=REF_LACTATE,
 ) -> np.ndarray:
     """P(vaso_on) from the structural (expanded) model.
 
@@ -1019,6 +1117,7 @@ def predict_p_structural(
     arrs = {
         "age": ages, "p_f_ratio": p_f_ratio, "creatinine": creatinine,
         "platelet": platelet, "bilirubin": bilirubin, "gcs": gcs,
+        "lactate": lactate,
         "nee": nees, "time": times, "rrt": rrt,
     }
     arrs = {k: np.atleast_1d(np.asarray(v, dtype=float)) for k, v in arrs.items()}
@@ -1028,7 +1127,10 @@ def predict_p_structural(
 
     means, sds, coef = model["means"], model["sds"], model["coefficients"]
     nee_b  = _rcs_basis(arrs["nee"],  np.array(model["nee_knots"]))
-    time_b = _rcs_basis(arrs["time"], np.array(model["time_knots"]))
+    # No time basis when the hours-since-initiation spline is out of the model: the
+    # `times` argument is then accepted and ignored (predictions are flat in time).
+    _has_time = "rcs_time_0" in coef
+    time_b = _rcs_basis(arrs["time"], np.array(model["time_knots"])) if _has_time else None
 
     lp = np.full(n, coef["intercept"]["beta"])
     for c in _CONT_COLS:
@@ -1040,8 +1142,9 @@ def predict_p_structural(
             lp += coef[col]["beta"] * (device_arr == d).astype(float)
     for i in range(nee_b.shape[1]):
         lp += coef[f"rcs_nee_{i}"]["beta"] * nee_b[:, i]
-    for i in range(time_b.shape[1]):
-        lp += coef[f"rcs_time_{i}"]["beta"] * time_b[:, i]
+    if _has_time:
+        for i in range(time_b.shape[1]):
+            lp += coef[f"rcs_time_{i}"]["beta"] * time_b[:, i]
     if ward_type is not None:
         wd_col = f"ward_{ward_type}"
         if wd_col in coef:
@@ -1058,6 +1161,9 @@ def predict_p_structural(
 def plot_approach2_time(site_models: dict, out_dir: Path, cohort_label: str, pal: dict):
     """P(vaso_on) over time for reference patient at each site."""
     if not site_models:
+        return
+    if not INCLUDE_TIME_SPLINE:
+        print("  Skipped: approach2_time_varying (hours since NE initiation is not in the model)")
         return
 
     t_max     = min(max(max(m["time_knots"]) for m in site_models.values()), 120)
@@ -1135,20 +1241,72 @@ def plot_approach2_nee(
 
 # ── Covariate-level variance decomposition (Nakagawa & Schielzeth 2013) ───────
 
-# Maps group label -> function: col_name -> bool (True = belongs to this group)
-_COVAR_GROUPS: dict = {
+# Maps group label -> function: col_name -> bool (True = belongs to this group).
+# _COVAR_GROUPS_ALL is the master; _COVAR_GROUPS is the subset in play for the current
+# model arm and time-spline setting, rebuilt by _set_model_arm().
+_COVAR_GROUPS_ALL: dict = {
     "Age":             lambda c: c == "age_c",
     "P/F ratio":       lambda c: c == "p_f_ratio_c",
     "Creatinine":      lambda c: c == "creatinine_c",
     "Platelets":       lambda c: c == "platelet_c",
     "Bilirubin":       lambda c: c == "bilirubin_c",
     "GCS":             lambda c: c == "gcs_c",
+    "Lactate":         lambda c: c == "lactate_c",
     "RRT":             lambda c: c == "rrt",
     "Device category": lambda c: c.startswith("device_"),
     "ICU type":        lambda c: c.startswith("icu_"),
     "NEE dose":        lambda c: c.startswith("rcs_nee_"),
     "Time on NE":      lambda c: c.startswith("rcs_time_"),
 }
+
+_COVAR_GROUPS: dict = {}       # populated by _set_model_arm()
+
+
+def _set_model_arm(arm: str) -> None:
+    """Switch the module between the no-lactate and with-lactate specifications.
+
+    Rebinds every module global that encodes which covariates exist, so that one process
+    can fit both arms in turn without them leaking into each other:
+
+      MODEL_ARM / INCLUDE_LACTATE   the arm itself
+      _CONT_COLS                    z-scored continuous covariates -> design matrix
+      _LOCF_COLS                    columns forward-filled in _prep_person_hours
+      _COVAR_GROUPS                 variance-attribution groups (a group with no columns
+                                    would otherwise be reported as a spurious 0% bar)
+
+    Also clears _FIT_CACHE. The cache is keyed by (arm, cohort, site) so a stale entry
+    could not be read back under the wrong arm anyway, but the cached statsmodels fits and
+    design matrices are the largest objects this script holds and there is no reason to
+    carry one arm's into the next.
+    """
+    global MODEL_ARM, INCLUDE_LACTATE, _CONT_COLS, _LOCF_COLS, _COVAR_GROUPS
+    if arm not in _av.MODEL_ARMS:
+        raise ValueError(f"unknown model arm {arm!r}; expected one of {_av.MODEL_ARMS}")
+
+    MODEL_ARM = arm
+    INCLUDE_LACTATE = (arm == "lactate")
+
+    _CONT_COLS = list(_CONT_COLS_BASE) + (["lactate"] if INCLUDE_LACTATE else [])
+    _LOCF_COLS = list(_LOCF_COLS_BASE) + (["lactate"] if INCLUDE_LACTATE else [])
+
+    _COVAR_GROUPS = dict(_COVAR_GROUPS_ALL)
+    if not INCLUDE_LACTATE:
+        # No lactate term in the design matrix -- drop the group rather than report it as 0%.
+        _COVAR_GROUPS.pop("Lactate")
+    if not INCLUDE_TIME_SPLINE:
+        # No time terms to attribute variance to - drop the group rather than report it as 0%.
+        _COVAR_GROUPS.pop("Time on NE")
+
+    _FIT_CACHE.clear()
+
+
+# Default arm at import time. 08 imports this module for its model code and never calls
+# _set_model_arm, so the import-time state has to be a valid, complete specification.
+_set_model_arm(_av.MODEL_DEFAULT)
+
+# GLMM grouping factors -> the labels used in the variance-attribution figures. Keyed by the
+# column names in glmm_cloglog.RE_COLS; anything unmapped falls through under its raw name.
+_RE_GROUP_LABELS = {"location_name": "ICU unit", "hospital_id": "Hospital"}
 
 _COVAR_COLORS: dict = {
     "Age":             "#a6cee3",
@@ -1190,7 +1348,10 @@ def build_icu_structure(model: dict, ph: pd.DataFrame) -> dict:
     ei = {ref: {"alpha": coef["intercept"]["beta"], "se": coef["intercept"]["se"],
                 "n_patients": int(npt.get(ref, 0)), "is_reference": True, "stable": True}}
     coefs = dict(coef)
-    for w in model["icu_categories"]:
+    # The GLMM can drop a fixed-effect column that went constant after rows with a missing
+    # grouping level were removed, so a category listed at design time may have no coefficient.
+    _icu_present = [w for w in model["icu_categories"] if f"icu_{w}" in names and f"icu_{w}" in coef]
+    for w in _icu_present:
         iw    = names.index(f"icu_{w}")
         alpha = float(coef["intercept"]["beta"] + coef[f"icu_{w}"]["beta"])
         se    = float(np.sqrt(max(0.0, cov[i0, i0] + cov[iw, iw] + 2 * cov[i0, iw])))
@@ -1211,7 +1372,7 @@ def build_icu_structure(model: dict, ph: pd.DataFrame) -> dict:
         "means": model["means"], "sds": model["sds"],
         "device_categories": model["device_categories"],
         "nee_knots": model["nee_knots"], "time_knots": model["time_knots"],
-        "ward_levels": list(model["icu_categories"]), "ward_ref": ref,
+        "ward_levels": list(_icu_present), "ward_ref": ref,
         "hosp_levels": [], "hosp_ref": None,
         "coefficients": coefs,
         "ward_effective_intercepts": ei,
@@ -1288,7 +1449,10 @@ def compute_covariate_variance_explained(
             print(f"  [{site}] covariate variance skipped — {exc}")
             continue
 
-        beta_vec = np.array([model["coefficients"][c]["beta"] for c in col_names])
+        # .get, not []: a GLMM fit may omit a term that _build_design_matrix still emits
+        # (see build_icu_structure). A dropped term contributes nothing, so beta = 0.
+        _cf = model["coefficients"]
+        beta_vec = np.array([float(_cf.get(c, {}).get("beta", 0.0)) for c in col_names])
 
         group_sigma2: dict = {}
         for grp, match_fn in _COVAR_GROUPS.items():
@@ -1298,9 +1462,16 @@ def compute_covariate_variance_explained(
 
         sigma2_fixed = float(sum(group_sigma2.values()))
 
+        # Random-intercept variances from the GLMM (absent for a plain GLM fit). These are
+        # estimated variance components, not Var(X_g b_g), so they enter the total directly
+        # rather than being computed from the design matrix.
+        re_sigma2 = {_RE_GROUP_LABELS.get(v["group"], v["group"]): float(v["tau2"])
+                     for v in (model.get("variance_components") or [])}
+        sigma2_re = float(sum(re_sigma2.values()))
+
         # Between-site variance needs other sites: 0 inside a single-site model, added by 08.
         sigma2_site = float(me_result.get("dl_tau2") or 0.0)
-        sigma2_total = sigma2_fixed + sigma2_site + resid_var
+        sigma2_total = sigma2_fixed + sigma2_re + sigma2_site + resid_var
 
         def _pct(v: float) -> float:
             return v / sigma2_total * 100 if sigma2_total > 0 else 0.0
@@ -1308,13 +1479,16 @@ def compute_covariate_variance_explained(
         results[site] = {
             "n_patients":    model["n_patients"],
             "group_sigma2":  group_sigma2,
+            "re_sigma2":     re_sigma2,
             "sigma2_fixed":  sigma2_fixed,
+            "sigma2_re":     sigma2_re,
             "sigma2_site":   sigma2_site,
             "sigma2_resid":  resid_var,
             "sigma2_total":  sigma2_total,
             "r2_marginal":   sigma2_fixed / sigma2_total if sigma2_total > 0 else float("nan"),
-            "r2_conditional": (sigma2_fixed + sigma2_site) / sigma2_total if sigma2_total > 0 else float("nan"),
+            "r2_conditional": (sigma2_fixed + sigma2_re + sigma2_site) / sigma2_total if sigma2_total > 0 else float("nan"),
             "pct_groups":    {g: _pct(v) for g, v in group_sigma2.items()},
+            "pct_re":        {g: _pct(v) for g, v in re_sigma2.items()},
             "pct_site":      _pct(sigma2_site),
             "pct_resid":     _pct(resid_var),
         }
@@ -1394,6 +1568,9 @@ def plot_approach2_time_by_group(
     ei_key = "ward_effective_intercepts" if label == "ward" else "hospital_effective_intercepts"
     ei = structural_model.get(ei_key, {})
     if len(ei) < 2:
+        return
+    if not INCLUDE_TIME_SPLINE:
+        print(f"  Skipped: approach2_time_by_{label} (hours since NE initiation is not in the model)")
         return
 
     t_max = min(max(structural_model.get("time_knots", [120])), 120)
@@ -1979,7 +2156,7 @@ def run_site_diagnostics(cohort_label: str, site: str, out_dir: Path, tau2_ward=
     convergence / singularity, residuals, VIF, covariate balance (vasopressin-on vs off hours),
     missing data, ICU-type cluster counts, leave-one-ICU-type-out sensitivity of the NEE spline term,
     plus a markdown summary. Written to <cohort>/diagnostics/."""
-    cached = _FIT_CACHE.get((cohort_label, site))
+    cached = _FIT_CACHE.get((MODEL_ARM, cohort_label, site))
     if cached is None:
         print("  [diagnostics] no cached fit — skipped")
         return
@@ -2022,74 +2199,198 @@ def run_for_cohort(cohort_label: str):
     cohort_path = PATIENT_LEVEL_DIR / f"cohort_{cohort_label}.parquet"
     feat_path   = PATIENT_LEVEL_DIR / "features.parquet"
 
-    if not cohort_path.exists():
-        print(f"  Cohort file not found: {cohort_path}"); return
     if not feat_path.exists():
-        print(f"  Features file not found: {feat_path}"); return
+        # No features at all means 01 never ran at this site. Skipping every cohort here
+        # would exit 0 and look like a clean run, so this is an error, not a skip.
+        raise SystemExit(
+            f"ERROR: {feat_path} not found. 05 needs 01's output for {SITE_NAME}; run "
+            f"01_clif_extract.py (or 01b_mimic_extract.py) first, then check OUTPUT_ROOT / "
+            f"SITE_NAME in config/config.py."
+        )
+    if not cohort_path.exists():
+        # Expected for a cohort this site does not define (MIMIC has no rhee_clifpy).
+        print(f"  SKIP {cohort_label}: cohort file not found ({cohort_path})"); return
 
-    out = OUTPUT_ROOT / "output" / f"upload_to_box_{SITE_NAME}" / cohort_label
+    # <cohort dir>/models/<arm>/ -- the window tags the cohort directory (it changes which
+    # patients are in the cohort, so it has to separate 02 and 04's outputs too), while the
+    # model arm nests inside it (it changes only the fits below). Each arm folder is
+    # self-contained: the arm-invariant figures, notably the location-transition heatmaps,
+    # are written into both rather than shared, so an arm folder can be read on its own.
+    cohort_dir = (OUTPUT_ROOT / "output" / f"upload_to_box_{SITE_NAME}"
+                  / _av.cohort_dir_name(cohort_label, WINDOW))
+    out = _av.model_dir(cohort_dir, MODEL_ARM)
     out.mkdir(parents=True, exist_ok=True)
     plots = out / "plots"                     # all figures in one folder (CSV/JSON stay in out)
     plots.mkdir(parents=True, exist_ok=True)
 
+    plog.checkpoint(f"Reading patient-level data (cohort={cohort_label}, site={SITE_NAME})")
     site_cohort   = pd.read_parquet(cohort_path)
     site_features = pd.read_parquet(feat_path)
     site_features = site_features[site_features["stay_id"].isin(set(site_cohort["stay_id"]))].copy()
 
+    # Restrict to the main-analysis years. The extract keeps every year; this is where the
+    # window is applied for the hazard models (02 does the same for the descriptive tables).
+    site_cohort, site_features, _, _ = _yw.filter_cohort_and_features(
+        site_cohort, site_features, YEAR_MIN, YEAR_MAX, site=SITE_NAME
+    )
+    if site_cohort.empty:
+        print("  No patients inside the analysis year window — skipping."); return
+
     # ── The one site GLM ──────────────────────────────────────────────────
-    print(f"\n[{SITE_NAME}] Fitting site-specific discrete-time hazard GLM (cloglog link)...")
+    plog.checkpoint("Building person-hours (one row per patient-hour at risk)")
     ph = _prep_person_hours(site_cohort, site_features)
     print(f"  person-hours after prep: {ph.shape}")
     if ph.empty:
         print("  No complete person-hours — skipping."); return
-    model = fit_site_logistic(ph, cohort_label, SITE_NAME)
-    print(f"  n={model['n_patients']:,}  vaso_on={model['n_vaso_on']:,}  "
-          f"alpha={model['coefficients']['intercept']['beta']:+.4f}  "
-          f"P_ref={model['ref_patient_p_t5']:.1%}  ICU ref={model['icu_ref']}")
+    plog.checkpoint(f"[{SITE_NAME}] Fitting the site discrete-time hazard GLM (cloglog link)")
+    model_glm = fit_site_logistic(ph, cohort_label, SITE_NAME)
+    print(f"  n={model_glm['n_patients']:,}  vaso_on={model_glm['n_vaso_on']:,}  "
+          f"alpha={model_glm['coefficients']['intercept']['beta']:+.4f}  "
+          f"P_ref={model_glm['ref_patient_p_t5']:.1%}  ICU ref={model_glm['icu_ref']}")
+
+    # -- Cloglog GLMM: random intercepts for ICU unit and hospital --------
+    # This is the PRIMARY model for everything downstream -- plots, variance attribution,
+    # coefficient table and the packet 08 reads. The GLM above supplies the design (knots,
+    # z-scoring, device/ICU category sets) and stays in the packet as `per_site_model_glm`
+    # for comparison, but its coefficients are superseded wherever the GLMM converges.
+    # Where the GLMM cannot be fit -- a site with no location_name and a single hospital, so
+    # neither grouping factor is identifiable -- the GLM remains the model for that site and
+    # `model_type` records which was used, so a mixed set of sites is never silently pooled.
+    plog.checkpoint("Cloglog GLMM (ICU-unit / hospital random intercepts, via lme4)")
+    glmm, glmm_re = None, None
+    try:
+        _cached = _FIT_CACHE.get((MODEL_ARM, cohort_label, SITE_NAME))
+        if _cached is None:
+            print("  [glmm] no cached GLM fit -- skipped")
+        else:
+            _gdf = _cached["df"].copy()
+            _idx = site_cohort.drop_duplicates("stay_id").set_index("stay_id")
+            for _g in _glmm_mod.RE_COLS:
+                if _g in _idx.columns:
+                    # map, not merge: keeps row order and length aligned with X
+                    _gdf[_g] = _gdf["stay_id"].map(_idx[_g])
+            glmm = _glmm_mod.fit_site_glmm(
+                _gdf, _cached["X"], _cached["col_names"], SITE_NAME,
+                PATIENT_LEVEL_DIR / "glmm_work" / MODEL_ARM, cohort=cohort_label)
+            if glmm is not None:
+                _vc = _glmm_mod.variance_components_frame(glmm, cohort_label, SITE_NAME)
+                _vc.to_csv(out / f"glmm_variance_components_{cohort_label}_{SITE_NAME}.csv",
+                           index=False)
+                print(f"  Saved: glmm_variance_components_{cohort_label}_{SITE_NAME}.csv")
+                # Per-level shrunken intercepts (ICU unit / hospital). Additive: nothing
+                # else reads this, and an older R without the ranef block yields an empty
+                # frame, in which case no CSV is written and the packet key is [].
+                glmm_re = _glmm_mod.random_effects_frame(
+                    glmm, cohort_label, SITE_NAME, MIN_RE_LEVEL_N_PATIENTS)
+                if not glmm_re.empty:
+                    glmm_re.to_csv(
+                        out / f"glmm_random_effects_{cohort_label}_{SITE_NAME}.csv", index=False)
+                    print(f"  Saved: glmm_random_effects_{cohort_label}_{SITE_NAME}.csv "
+                          f"({len(glmm_re)} levels across "
+                          f"{glmm_re['group'].nunique()} grouping factor(s); "
+                          # n_levels_suppressed is repeated on every row of a group, so the
+                          # count per group is its first value -- summing counts it once per
+                          # surviving level instead (24 withheld read as 192 at UCMC).
+                          f"{int(glmm_re.groupby('group')['n_levels_suppressed'].first().sum())}"
+                          f" below the n>={MIN_RE_LEVEL_N_PATIENTS} floor withheld)")
+                else:
+                    print("  [glmm] no per-level random effects available "
+                          "(older R result, condVar failed, or every level below the floor)")
+    except Exception as _exc:
+        print(f"  [glmm] failed: {_exc}")
+
+    # -- Promote the GLMM to the single model used from here on ------------
+    if glmm is not None:
+        model = dict(model_glm)                 # keeps knots, means, sds, category sets
+        model.update({
+            "model_type":           "glmm",
+            "model_desc":           glmm["model"],
+            "coefficients":         glmm["coefficients"],
+            "col_names":            glmm["col_names"],
+            "cov":                  glmm["cov"],
+            "variance_components":  glmm["variance_components"],
+            "n_ph_rows":            glmm["n_obs"],
+            "glmm_n_rows_dropped":  glmm["n_rows_dropped"],
+            "glmm_dropped_terms":   glmm["dropped_terms"],
+            "glmm_singular":        glmm["singular"],
+            "glmm_nAGQ":            glmm["nAGQ"],
+            "aic":                  glmm["aic"],
+            "loglik":               glmm["loglik"],
+        })
+        model["ref_patient_p_t5"] = float(predict_p(model, REF_AGE, REF_NEE, REF_TIME).item())
+        _d = model["coefficients"]["intercept"]["beta"] - model_glm["coefficients"]["intercept"]["beta"]
+        print(f"  [primary] GLMM  alpha={model['coefficients']['intercept']['beta']:+.4f} "
+              f"(GLM {model_glm['coefficients']['intercept']['beta']:+.4f}, delta {_d:+.4f})  "
+              f"P_ref={model['ref_patient_p_t5']:.2%}")
+        if model["glmm_dropped_terms"]:
+            print(f"  [primary] terms dropped by the GLMM: {model['glmm_dropped_terms']}")
+    else:
+        model = model_glm
+        model["model_type"] = "glm"
+        print("  [primary] GLMM unavailable at this site -- the GLM remains the primary model")
 
     site_models = {SITE_NAME: model}
     pal = {SITE_NAME: {k.upper(): v for k, v in LOGO_PAL.items()}.get(SITE_NAME.upper(), _DEFAULT_COLORS[0])}
 
-    print("\n--- Reference-patient P(vaso) vs time / vs NEE ---")
+    plog.checkpoint("Reference-patient P(vaso) vs time / vs NEE")
     plot_approach2_time(site_models, plots, cohort_label, pal)
     plot_approach2_nee(site_models, {SITE_NAME: ph}, plots, cohort_label, pal)
 
     # ── ICU-type effective intercepts from the same fit ───────────────────
-    print("\n--- ICU-type effective intercepts (from the site GLM) ---")
+    plog.checkpoint(f"ICU-type effective intercepts (from the site {model['model_type'].upper()})")
     struct = build_icu_structure(model, ph)
     plot_group_intercepts(struct, plots, cohort_label, SITE_NAME, "ward")
     plot_approach2_time_by_group(struct, plots, cohort_label, SITE_NAME, "ward")
     plot_approach2_nee_by_group(struct, ph, plots, cohort_label, SITE_NAME, "ward")
 
     # ── Model diagnostics on the fitted GLM ───────────────────────────────
-    print("--- Model diagnostics ---")
+    # Still the GLM: these read the cached statsmodels fit (residuals, leverage, influence),
+    # which lme4 does not expose through the JSON handoff. The fixed effects they describe are
+    # near-identical to the GLMM ones wherever tau^2 is small.
+    plog.checkpoint("Model diagnostics (residuals / leverage / influence, on the GLM fit)")
     try:
         run_site_diagnostics(cohort_label, SITE_NAME, out / "diagnostics", struct.get("tau2_ward"))
     except Exception as _exc:
         print(f"  [diagnostics] failed: {_exc}")
 
     # ── Variance of each covariate group's linear-predictor contribution ──
-    print("\n--- Covariate variance explained (site-level component added downstream) ---")
+    plog.checkpoint("Covariate variance explained (site-level component added downstream)")
     covar_variance = compute_covariate_variance_explained(
         {SITE_NAME: ph}, site_models, {SITE_NAME: struct}, {}
     )
 
     # ── Location transitions ──────────────────────────────────────────────
-    print("\n--- Location transition heatmaps ---")
+    plog.checkpoint("Location transition heatmaps")
     plot_location_transition_heatmap(site_cohort, plots, cohort_label, SITE_NAME)
-    print("\n--- Location transition outcome heatmaps ---")
+    plog.checkpoint("Location transition outcome heatmaps")
     plot_location_transition_outcome_heatmaps(site_cohort, site_features, plots, cohort_label, SITE_NAME)
 
     # ── Packet (this site only) ───────────────────────────────────────────
+    plog.checkpoint("Writing the site packet and the coefficient / ward-intercept tables")
     packet = {
         "site":               SITE_NAME,
         "cohort":             cohort_label,
-        "per_site_model":     model,                    # coefficients, SEs, full covariance, knots, scaling
+        # Which of the two parallel analyses this packet belongs to. 08 checks both and
+        # refuses to pool packets from different arms or windows into one estimate.
+        "model_arm":          MODEL_ARM,
+        "include_lactate":    bool(INCLUDE_LACTATE),
+        "window":             WINDOW,
+        "window_label":       _av.window_label(WINDOW, _cfg),
+        "year_min":           YEAR_MIN,
+        "year_max":           YEAR_MAX,
+        "per_site_model":     model,                    # PRIMARY: GLMM where it converged, else the GLM
+        "per_site_model_glm": model_glm,                # the fixed-effects-only GLM, for comparison
+        "per_site_glmm":      glmm,                     # full GLMM result incl. variance components (None if unavailable)
+        # Per-level shrunken (empirical-Bayes) intercepts for ICU unit / hospital, filtered
+        # to the disclosure floor. Read by 14_caterpillar_variation.py; [] where the GLMM
+        # was not fit or the R side produced no ranef block.
+        "per_site_random_effects": ([] if glmm_re is None or glmm_re.empty
+                                    else glmm_re.to_dict("records")),
         "per_site_models":    {SITE_NAME: model},       # same shape the coordinating scripts read
         "structural_models":  {SITE_NAME: struct},      # ICU-type effective intercepts (ward == ICU type)
         "covariate_variance": covar_variance,
     }
-    pkt_path = out / f"site_variation_packet_{cohort_label}_{SITE_NAME}.json"
+    pkt_path = out / _av.packet_name(cohort_label, SITE_NAME)
     with open(pkt_path, "w", encoding="utf-8") as fout:
         json.dump(packet, fout, indent=2)
 
@@ -2098,20 +2399,48 @@ def run_for_cohort(cohort_label: str):
         export_group_intercept_table(struct, "ward").to_csv(
             out / f"ward_intercepts_{cohort_label}_{SITE_NAME}.csv", index=False)
     print(f"\nSaved packet: {pkt_path}")
+    plog.finish(f"outputs in {out}")
 
 
 def main():
     cohorts = ["sepsis3", "rhee", "rhee_clifpy"] if COHORT_ARG == "both" else [COHORT_ARG]
-    for c in cohorts:
-        print("\n" + "=" * 60)
-        print(f"COHORT: {c.upper()}  |  SITE: {SITE_NAME}")
-        print("=" * 60)
-        try:
-            run_for_cohort(c)
-        except Exception as _e:
-            import traceback
-            print(f"ERROR running {c}: {_e}")
-            traceback.print_exc()
+    arms = _av.resolve_model_arms(_args.model)
+
+    # Arm is the OUTER loop: _set_model_arm rebinds module globals and clears the fit cache,
+    # so finishing every cohort under one specification before switching keeps the number of
+    # switches (and with it the chance of a stale global) to one per arm, not one per cohort.
+    failures = []
+    for arm in arms:
+        _set_model_arm(arm)
+        print("\n" + "#" * 60)
+        print(f"MODEL ARM: {arm} ({_av.MODEL_LABEL[arm]}) - {_av.MODEL_DESCRIPTION[arm]}")
+        print(f"WINDOW:    {WINDOW} ({_av.window_label(WINDOW, _cfg)})")
+        print("#" * 60)
+        for c in cohorts:
+            # One checkpoint sequence per (arm, cohort): the counter restarts so each
+            # block of the log reads 1/11..11/11 rather than climbing to 66 over the run.
+            plog.configure(f"05 {arm}/{c}", total=11)
+            plog.banner(
+                f"05_site_variation_analysis.py - {SITE_NAME} / {c} / arm={arm} / window={WINDOW}",
+                site=SITE_NAME, cohort=c, model_arm=f"{arm} ({_av.MODEL_LABEL[arm]})",
+                window=f"{WINDOW} ({_av.window_label(WINDOW, _cfg)})",
+                input=PATIENT_LEVEL_DIR,
+            )
+            try:
+                run_for_cohort(c)
+            except Exception as _e:
+                import traceback
+                print(f"ERROR running {c} [{arm}]: {_e}")
+                traceback.print_exc()
+                print(f"[CHK 05 {arm}/{c}] last checkpoint reached: "
+                      f"{plog.last_checkpoint() or '(none - failed during setup)'}")
+                failures.append(f"{c}/{arm}")
+
+    # One arm failing must not look like a clean run: the coordinating step would otherwise
+    # silently pool whatever packets are on disk, which may be a previous run's.
+    if failures:
+        print(f"\n{len(failures)} cohort/arm combination(s) FAILED: {', '.join(failures)}")
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

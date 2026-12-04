@@ -1,349 +1,351 @@
-# code/
+# code/ — analysis pipeline
 
-Per-site analysis scripts for the vasopressin epidemiology project.
+Paper-only pipeline for the vasopressin epidemiology manuscript (Sepsis-3 main; Rhee and
+Rhee-clifpy for sensitivity / supplement). Everything not on this list is in `../archive/`.
 
-## Cohort structure
+Run order: per-site steps at every site (`run_pipeline.py`), then the coordinating-site steps
+(`run_coordinating_pipeline.py`) once the `output/upload_to_box_<SITE>/` folders have been collected.
 
-Three cohorts, all anchored at t=0 = first norepinephrine (NE) administration. Each definition identifies an **infection anchor** from antibiotics and blood cultures, then requires **t=0 within ±`NE_WINDOW_HOURS` (24 h) of that anchor** — two-sided and inclusive, so NE may start before or after the infection event.
+## Reading the console log (`pipeline_log.py`)
 
-| Cohort | Criteria |
-|--------|----------|
-| **sepsis3** | CMS qualifying IV abx + blood culture within 24 h of each other (anchor = earlier of the pair); NE start within ±24 h of the anchor; lactate > 2 mmol/L within ±24 h of the anchor |
-| **rhee** | Blood culture within ±24 h of NE start; first qualifying IV abx within 2 calendar days of that culture; ≥4 consecutive qualifying antibiotic calendar days (≤1-day gap) or course ends ≤1 day before discharge/death; lactate ≥ 2 mmol/L within ±24 h of NE start |
-| **rhee_clifpy** | clifpy `compute_ase(include_lactate=True, apply_rit=True)`; ASE episode's blood culture within ±24 h of NE start; lactate ≥ 2 is one of six optional organ-dysfunction criteria (not a hard filter); 14-day RIT de-duplication applied |
+Every per-site step (01 / 01b / 02 / 04 / 05) opens with a banner naming the site, cohort,
+window, resolved input/output paths and library versions, verifies its inputs exist, and then
+prints one timed checkpoint per stage:
 
-When a patient has several qualifying infection anchors, candidates are restricted to those inside the ±24 h window and the **earliest remaining** one becomes `infection_dttm`. A patient therefore qualifies on *any* in-window anchor, not only the earliest overall — an early out-of-window infection does not disqualify a patient whose later infection sits next to NE start.
-
-`01_clif_extract.py` produces `cohort_sepsis3.parquet`, `cohort_rhee.parquet`, `cohort_rhee_clifpy.parquet`, three `cohort_filter_counts_<cohort>.csv` files, `ne_zero_at_t0_diagnostic.csv`, and a shared `features.parquet` (hourly features for the union of all three cohorts). Downstream scripts accept `--cohort sepsis3|rhee|rhee_clifpy|both`; `02_site_summary.py`, `04_epi_analysis.py`, `05_site_variation_analysis.py`, and `06_eligible_untreated_analysis.py` default to `both`, running each cohort in turn.
-
----
-
-## Scripts
-
-### Per-site scripts (run at each participating site)
-
-| Script | Purpose |
-|--------|---------|
-| `01_clif_extract.py` | Extract dual-cohort septic shock cohort + hourly features from CLIF 2.1.0 parquet tables |
-| `02_site_summary.py` | Compute federated-safe aggregate statistics; write shareable CSVs to `upload_to_box_<SITE>/<cohort>/` |
-| `03_cohort_comparison_summary.py` | Federated-safe three-cohort comparison stats (Sepsis-3, Rhee, Rhee-clifpy); write `upload_to_box_<SITE>/cohort_comparison/cohort_comparison_stats.json` |
-| `04_epi_analysis.py` | Epidemiological characterization; write figures + CSVs to `upload_to_box_<SITE>/<cohort>/epi_analysis/` |
-| `05_site_variation_analysis.py` | Site-specific hospital/ICU variation analysis: fixed-effects intercept comparison, DL mixed-effects pooling (ICC/MOR), patient/ward/hospital/site variance decomposition; write `site_variation_packet_<cohort>_<SITE>.json` |
-| `06_eligible_untreated_analysis.py` | "Eligible but untreated" analysis: among patients sustaining high NEE (±MAP < 65) without vasopressin, classify mechanism (comfort care / too brief / MAP recovered / unexpectedly untreated) and characterize the unexpectedly untreated group; write figures + summary CSV to `upload_to_box_<SITE>/<cohort>/eligible_untreated/`. Requires `clif_code_status.parquet` (beta — degrades gracefully if absent). |
-
-Use `run_pipeline.py` to run scripts 01–06 in sequence at a site.
-
-### Coordinating-site scripts (run once, after collecting all `upload_to_box_<SITE>/` folders)
-
-| Script | Purpose |
-|--------|---------|
-| `07_multisite_epi_plots.py` | Multi-site epi comparison figures (KM curves, etc.) |
-| `08_cross_site_variation_analysis.py` | Pooled GEE logistic regression + DL meta-analysis across sites |
-| `09_cross_site_vasopressin_analysis.py` | Cross-site vasopressor combination and timing tables + plots |
-| `10_consolidated_report.py` | Single HTML report combining all cross-site results |
-| `11_ne_infection_timing.py` | NE vs infection timing density plots from per-site `timing_stats.json` aggregates |
-
-Use `run_coordinating_pipeline.py` to run scripts 07–11 in sequence.
-
----
-
-## Usage
-
-### Run all per-site scripts at once
-
-```bash
-uv run python code/run_pipeline.py
+```
+[CHK 04 | 14/26 | +00:02:46] Analysis 2D_pressor_summary: pressor count, dose, ...
+[CHK 04 | 14/26 done 4m27s] Analysis 2D_pressor_summary: pressor count, dose, ...
 ```
 
-### Or run individually
+`CHK <step>` is the grep handle, `14/26` the position in that script's checkpoint list, and
+`+00:02:46` wall time since the script started. The `done` line is emitted when the *next* stage
+starts, and only for stages over `pipeline_log.DONE_THRESHOLD_S` (1 s), so every slow stage is
+named beside its own duration without a line per trivial one. 05 restarts the counter per
+(arm, cohort), and 01 runs three sequences (`01-A` cohort identification, `01-B` feature
+extraction, `01-C` validation and save).
 
-```bash
-# Extraction (writes PHI intermediate to output/patient_level_data_<SITE>/)
-uv run python code/01_clif_extract.py
+On an unhandled error the scripts print the last checkpoint reached after the traceback, which is
+what locates a failure inside 04's flat top-level sequence. A missing required input fails in the
+first second with the path it looked for, rather than mid-run. `PIPELINE_LOG_QUIET=1` silences
+everything but failures.
 
-# Federated summary (writes shareable CSVs to output/upload_to_box_<SITE>/<cohort>/)
-uv run python code/02_site_summary.py                  
+**Ask a site to capture this log** (`... > run.log 2>&1`) — it is the only artifact that says
+where a remote run stopped and what it was slow at.
 
-# Cohort-comparison summary (sepsis3 vs rhee; needs both cohort files)
-uv run python code/03_cohort_comparison_summary.py
+## The two analysis variants (`analysis_variants.py`)
 
-# Epidemiological analysis
-uv run python code/04_epi_analysis.py           
+Everything below 01 is run once per **(window, model arm)** pair. Both axes are defined in one
+place, `analysis_variants.py`, so the per-site and coordinating scripts cannot disagree about
+where a variant lives.
 
-# Site variation analysis (fixed-effects + DL mixed-effects pooling + variance decomposition)
-uv run python code/05_site_variation_analysis.py
+| Axis | Values | What changes | Where it goes |
+|---|---|---|---|
+| **window** (`--window`) | `main` (default), `all` | Which calendar years are in the cohort | tags the **cohort directory**: `sepsis3/` vs `sepsis3_allyears/` |
+| **model arm** (`--model`) | `base`, `lactate` (default) | Whether serum lactate is a covariate in the hazard model | nests **inside** it: `<cohort>/models/<arm>/` |
 
-# Eligible-but-untreated analysis (needs CLIF_DIR set in config.py for code_status)
-uv run python code/06_eligible_untreated_analysis.py
+The window changes the cohort itself, so it has to separate every downstream output (tables, epi
+figures and models alike) — hence a sibling cohort tree. The model arm changes only 05's fits and
+what 08/12 build from them, so 01/02/04 are identical across arms and it nests one level deeper.
+`main` is untagged, so the existing layout and every already-collected Box folder stay valid.
+
+Build the full comparison with:
+
+```
+uv run python code/run_pipeline.py --windows main all --models base lactate
+uv run python code/run_coordinating_pipeline.py --windows main all --models base lactate
 ```
 
----
+Both default to `--windows main` and `--models base lactate`. 01 is run once either way: the
+extract keeps every year and knows nothing about the model, so both windows read the same parquet.
 
-## Outputs
+**Re-run 05 everywhere before the next 08.** The packet moved from
+`<cohort>/site_variation_packet_*.json` to `<cohort>/models/<arm>/site_variation_packet_*.json`,
+and 08 only looks in the new location. Packets at the old path are ignored, not silently used.
 
-| Script | Output location | Notes |
-|--------|----------------|-------|
-| `01_clif_extract.py` | `output/patient_level_data_<SITE>/cohort_sepsis3.parquet`<br>`output/patient_level_data_<SITE>/cohort_rhee.parquet`<br>`output/patient_level_data_<SITE>/cohort_rhee_clifpy.parquet`<br>`output/patient_level_data_<SITE>/cohort_filter_counts_sepsis3.csv`<br>`output/patient_level_data_<SITE>/cohort_filter_counts_rhee.csv`<br>`output/patient_level_data_<SITE>/cohort_filter_counts_rhee_clifpy.csv`<br>`output/patient_level_data_<SITE>/ne_zero_at_t0_diagnostic.csv`<br>`output/patient_level_data_<SITE>/features.parquet` | PHI — never shared |
-| `02_site_summary.py` | `output/upload_to_box_<SITE>/<cohort>/` | Share |
-| `03_cohort_comparison_summary.py` | `output/upload_to_box_<SITE>/cohort_comparison/cohort_comparison_stats.json` | Share |
-| `04_epi_analysis.py` | `output/upload_to_box_<SITE>/<cohort>/epi_analysis/` | Share |
-| `05_site_variation_analysis.py` | `output/upload_to_box_<SITE>/<cohort>/site_variation_packet_<cohort>_<SITE>.json` | Share |
-| `06_eligible_untreated_analysis.py` | `output/upload_to_box_<SITE>/<cohort>/eligible_untreated/` | Share |
+Each packet now records the `model_arm`, `include_lactate`, `window` and year bounds it was fit
+under, and 08 refuses to pool a packet whose arm or window does not match the run — so a
+no-lactate site can never be averaged into a with-lactate estimate, and a 2019-2025 site can
+never be averaged into an all-years one, whatever folder the file was copied into.
 
----
+## The main-analysis year window
 
-## Prerequisites
+The main analysis covers **2019-2025 only** (`ANALYSIS_YEAR_MIN` / `ANALYSIS_YEAR_MAX` in
+`config/config.py`). The extract steps (01 / 01b) deliberately keep **every** year they can see; the
+restriction is applied downstream by `year_window.py`, which 02, 04, 05, 08 and 13 all call on the
+cohort frame immediately after reading it. Set either bound to `None` for an open end, or both to
+`None` to analyse all years.
 
-### CLIF 2.1.0 parquet files
+Prefer `--window all` over editing the config bounds: it removes the restriction for that run
+only, writes to the parallel `<cohort>_allyears` tree, and leaves the main-window outputs in
+place so the two can be compared. Editing `ANALYSIS_YEAR_MIN/MAX` changes what `main` means and
+overwrites the main tree.
 
-Required at `CLIF_DIR` (set in `config/config.py`):
+Two consequences worth knowing:
 
-| Table | Used for |
-|-------|----------|
-| `clif_adt.parquet` | ICU admission/discharge times, location at t=0 |
-| `clif_patient.parquet` | Demographics (sex, race, death date) |
-| `clif_hospitalization.parquet` | Discharge disposition, age at admission |
-| `clif_medication_admin_intermittent.parquet` | CMS qualifying antibiotics (sepsis criteria) |
-| `clif_medication_admin_continuous.parquet` | NE, vasopressin, all vasopressors, fluids |
-| `clif_microbiology_culture.parquet` | Blood cultures (sepsis criteria) |
-| `clif_vitals.parquet` | MAP, HR, SpO2, temperature, weight |
-| `clif_labs.parquet` | Creatinine, BUN, lactate, WBC, platelet |
-| `clif_respiratory_support.parquet` | IMV (ventilation flag) |
-| `clif_crrt_therapy.parquet` | Continuous RRT |
-| `clif_patient_assessments.parquet` | GCS (optional; zero-filled if absent) |
-| `clif_code_status.parquet` | Goals-of-care / DNR status for `06_eligible_untreated_analysis.py` (beta table — optional; comfort_care classification disabled if absent) |
+* 02 appends a `Restricted to analysis years 2019-2025 (excluded N)` row to
+  `cohort_filter_counts_<cohort>.csv`, so 09's patient flow diagram ends on the windowed N and still
+  reconciles. Patients excluded by the window are **not** in Table 1/2/3, the 70/15/15 split, the
+  epi figures, or any hazard model.
+* Because the extract keeps all years, the excluded years are still **observable**: 02 writes
+  `secular_trend_by_year.csv` from the unwindowed frames, and step 10 turns it into the secular-trend
+  supplement. Changing the window therefore does not require re-running 01 — only 02 onward.
 
-### Python environment
+Year comes from the cohort's `anchor_year_group` (the year of the NE start, t=0). At CLIF sites that
+is a single calendar year; in MIMIC it is a de-identified 3-year band, which is kept whenever **any**
+of its years falls in the window (the same overlap rule 01b uses for `MIMIC-anchoryears`).
 
-```bash
-uv sync
+## Per-site (federated; patient-level data never leaves the site)
+
+`uv run python code/run_pipeline.py` runs these in order for `MIMIC-all`, `MIMIC-anchoryears`, `UCMC`, `NU`
+(`--sites ...`, `--steps ...`, `--windows ...`, `--models ...`, `--dry-run`). It rewrites
+`config/config.py` per CLIF site and restores it afterwards. 01 runs once per site; 02/04/05 run
+once per window, and 05 once per window per model arm.
+
+| Step | Script | What it does |
+|---|---|---|
+| 01 | `01_clif_extract.py` | Cohorts (Sepsis-3, Rhee, Rhee-clifpy) + hourly features from CLIF tables |
+| 01b | `01b_mimic_extract.py` | Same for MIMIC. Extracts all years once and writes two sites: `MIMIC-all` and `MIMIC-anchoryears` (2017–2019, 2020–2022) |
+| 02 | `02_site_summary.py` | Aggregate-only Table 1, by-vaso-status table, features at initiation (overall / by ICU / by hospital), split counts, filter counts, and `cohort_tables.json` (Tables 1–3 incl. Mann-Whitney U for van Elteren pooling), plus `secular_trend_by_year.csv` — the one output computed over **all** years (see the year-window section) |
+| 04 | `04_epi_analysis.py` | KM / CIF by NEE bin, dose contribution per drug, pressor counts, pressor strategy (counts, enrichment, survival, PSM), vasopressor combinations and timing. Aggregate CSVs in `<cohort>/epi_analysis/`, figures in `<cohort>/plots/` |
+| 05 | `05_site_variation_analysis.py` | The site GLM / GLMM (below) in each model arm, ICU-type effective intercepts, reference-patient P(vaso) plots, model diagnostics, location-transition heatmaps. Writes `models/<arm>/site_variation_packet_<cohort>_<SITE>.json` |
+
+Steps 01–05 are site-specific: no pooling happens before the coordinating scripts.
+
+### Vasoactive dose units and NEE (01 / 01b)
+
+NEE is only as good as the dose units underneath it, and three separate defects used to inflate it (see the
+CHANGELOG entry for the evidence and the before/after numbers):
+
+* `add_nee()` now takes the **mean within a drug** for the hour and then **sums across drugs**. It used to sum
+  straight over `(stay_id, time_hour)`, which also added together every separate admin record of the same drug
+  inside the hour — so a site that re-charts a running infusion several times an hour got an NEE multiplied by
+  that record count.
+* `repair_vasoactive_dose_units()` corrects **weight-indexed unit labels that cannot be right**, before
+  conversion. A minority `mcg/kg/min` label at a site that otherwise charts `mcg/min`, carrying `mcg/min`
+  magnitudes, is relabelled wholesale; stray impossible records are relabelled even inside a unit that is
+  dominant and correct. Doses are never changed and rows are never dropped, and a site whose units are
+  consistent (UCMC: 789k norepinephrine `mcg/kg/min` records, median 0.10) is left untouched.
+* `drop_implausible_converted_doses()` nulls converted doses above `_CONVERTED_DOSE_CEILING` — values that are
+  impossible in any unit. The row is kept, and cohort entry keys off the NE admin timestamps only, so this
+  cannot change cohort membership.
+
+If a site's console output reports relabelled units or dropped doses, that is expected on data with these
+issues; the counts are printed per drug so they can be checked against the site's charting practice.
+
+### The site GLM (05)
+
+```
+base arm      (--model base)
+cloglog(P(vaso_start)) ~ intercept + age_c + p_f_ratio_c + device_category (reference: Room Air)
+        + creatinine_c + rrt + platelet_c + bilirubin_c + gcs_c + ICU type
+        + rcs(NEE, 4)
+
+lactate arm   (--model lactate, the default)
+                       ... the same, + lactate_c
 ```
 
-### Configuration
+**The two arms differ by one term.** `_set_model_arm()` in 05 rebinds the covariate lists
+(`_CONT_COLS`, the LOCF columns) and the variance-attribution groups together, so an arm can
+never be half-applied: a run with no lactate term also has no "Lactate" variance bar, rather
+than a spurious 0% one. The arms are fit in separate passes (arm is the outer loop in `main()`)
+and the statsmodels fit cache is keyed by arm and cleared on every switch, so one arm's design
+matrix cannot be reused by the other.
 
-Copy `config/config.example.py` to `config/config.py` and fill in your site's paths:
+Why lactate is an arm rather than simply always in: it is a **cohort-defining** variable for
+both Sepsis-3 and Rhee, which require lactate >= 2 mmol/L at entry, so its lower tail is
+truncated by construction and conditioning on it is not a free choice. Keeping both fits lets
+the paper show what the covariate does instead of asserting it. Note also that `REF_LACTATE`
+(4.5 mmol/L) is currently **UCMC-only**, unlike the other `REF_*` values — re-derive it as the
+initiator-weighted cross-site median before reporting a number from the lactate arm.
 
-```bash
-cp config/config.example.py config/config.py
+**No hours-since-initiation term.** `rcs(time, 4)` is out of the model (`INCLUDE_TIME_SPLINE = False`
+in 05, which 08 reads for the pooled GLM and the figure grids): the baseline hourly hazard is constant
+over time on NE, making the fit the grouped-time analogue of an exponential rather than a Cox model.
+Rows are still patient-hours and the risk set still shrinks over time. With the flag off, 05 skips
+`approach2_time_varying` / `approach2_time_by_ward`, 08 skips `p_vaso_vs_time` and draws
+`p_vaso_vs_nee` as one panel, and `p_vaso_reference_<cohort>.csv` has a single t column.
+
+Person-hours; continuous covariates z-scored with the site's own mean/SD. The link is **complementary
+log-log**, not logit: the outcome is a discrete-time hazard, so cloglog makes this the grouped-time analogue
+of a Cox proportional-hazards model, `exp(beta)` is a **hazard ratio**, and the coefficients do not depend on
+the width of the hourly interval. Latent-scale quantities (ICC, variance attribution) use the cloglog residual
+variance pi^2/6 instead of pi^2/3, and between-group spread is reported as a median hazard ratio (MHR). The
+link lives in one place: `new_family()` / `inv_link()` / `RESID_VAR` in `05_site_variation_analysis.py`, which
+08 imports.
+
+cloglog is much less forgiving numerically than logit, because eta enters the likelihood through
+`exp(exp(eta))` and statsmodels' IRLS has no line search: one overshooting step lands in the overflow region
+and the fit returns `|beta| ~ 1e14` with a NaN log-likelihood (this happens at NU and MIMIC-all; UCMC / RUSH /
+MIMIC-anchoryears are fine under plain IRLS). `fit_cloglog()` handles it by fitting **Newton on the
+QR-orthonormalized design** first — fit on `Q` where `X = Q R`, then map back with `beta = R^-1 b`, a pure
+reparameterization — with plain IRLS, warm-started IRLS and lbfgs as fallbacks. Each candidate has to be
+converged, finite, outside the overflow region and *stationary* by a scale-free relative-gradient test
+(`max |score_j| x se_j < 1e-4`), because lbfgs will otherwise report success without having moved off its
+starting values. The chosen route is printed whenever it is not the first. 08 skips a packet whose model did
+not converge, or that was fit with a different link, instead of pooling it.
+
+Standard errors always come from the expected (Fisher) information at the optimum, `(X' W X)^-1` via
+`fisher_cov()`, which is the usual GLM convention and what IRLS reports. The generic Newton path would
+otherwise hand back an observed-information covariance -- cloglog is non-canonical, so the two differ by ~0.3%
+here -- and a site's confidence intervals and DL pooling weight should not depend on which route converged.
+
+Note for interpreting the coefficient tables: `_rcs_basis()` uses the Harrell basis without the
+`/(k_max - k_min)^2` normalization, so the NEE spline coefficients are ~1e3 at every site, as large offsetting
+values on near-collinear columns. That is true of the logit fits too; the individual `rcs_nee_*` coefficients
+are not interpretable on their own, only the fitted curve is. ICU types with <30 patients are
+absorbed into the reference (MICU when present). If a site has no Room Air hours (MIMIC), the reference device
+falls back to the lowest-support device with enough patients (stored as `device_ref`); rare or separating device
+categories are merged into "Other". NEE spline knots fall back to the positive-NEE distribution when percentile
+knots collide (more than 35% of hours have NEE = 0). No hospital term, and no time term.
+
+### The site GLMM (05) — the primary model
+
+05 fits the same fixed effects as a **cloglog GLMM** with random intercepts for ICU unit
+(`location_name`) and hospital (`hospital_id`), via `glmm_cloglog.py` -> `fit_glmer.R` ->
+`lme4::glmer`. **This is the primary model: it is what the paper's figures and tables report.**
+Where it converges, 05 promotes its coefficients, covariance and `col_names` into
+`per_site_model` (keeping the GLM's knots, z-scoring and category sets, which define the design),
+so everything downstream — the reference-patient curves, the ICU-type effective intercepts, the
+coefficient table, the covariate variance shares and the packet 08 reads — comes from the GLMM
+without any change to the plotting code. `per_site_model["model_type"]` is `"glmm"` or `"glm"`,
+and the fixed-effects-only fit is kept alongside as `per_site_model_glm` for comparison.
+
+The random-intercept variances are *not* expressible as `Var(X_g b_g)`, so
+`compute_covariate_variance_explained` adds them to the decomposition directly, as the
+`re_sigma2` field; 08 renders them as the "ICU unit" and "Hospital" bars of the variance
+attribution figure, between ICU type and Site.
+
+**Structural zero vs. unmeasured.** A grouping factor observed at exactly one level has no
+between-group variance *by construction* — a single-hospital health system has no
+between-hospital variation to find — so `fit_glmer.R` reports it back as a skipped factor with
+`n_levels = 1` and `glmm_cloglog` records it as a variance component with `tau2 = 0` and
+`structural_zero = True`. A factor whose column is absent is merely unmeasured and is left out
+entirely. The distinction matters for the pooled bar: without it, a patient-weighted average of
+the "Hospital" share silently runs over only the multi-hospital sites. 08 additionally records
+`n_sites` per component and prints a note on the figure naming any component it could not average
+over every pooled site.
+
+**Where it cannot be fit**, the GLM remains the primary model for that site and `model_type`
+records it; 08 prints the per-site model types and warns when a run mixes the two. Model diagnostics (residuals,
+leverage, influence) still run on the cached statsmodels GLM fit, which lme4 does not expose
+through the JSON handoff.
+
+The fixed-effect design matrix is built in Python by `_build_design_matrix()` and handed to R as
+columns `v0..vN`, so the GLMM cannot drift from the GLM (same z-scoring, spline basis, dummy
+coding, reference levels and ICU-type absorption). R supplies only the random-effects machinery.
+
+**Why R.** statsmodels has no usable binomial GLMM here. `BinomialBayesMixedGLM.fit_vb` hardcodes
+logit (its ELBO is `-log(1 + exp(eta))`), so cloglog and the hazard-ratio reading are unavailable,
+and it returns a diagonal-only covariance. `.fit_map` keeps any link and returns a full covariance,
+but maximises the *joint* posterior over (fixed effects, variance components, random effects)
+without integrating the random effects out — degenerate for variance components: the objective
+gains `k_vc*v - 0.5*v^2/vcp_p^2` as `log(sd) -> -v`, so it stops at `v = (number of levels)` and
+tau^2 collapses to 0 from any start (`log_sd` = -32.000 at UCMC with 32 units, -13.000 at
+MIMIC-anchoryears with 13). lme4 maximises the marginal likelihood, so tau^2 is identified.
+
+Degrades gracefully: with no R/lme4, or no grouping factor reaching 5 levels, `per_site_glmm` is
+`None` and 05 falls back to the GLM as above. Every site records `location_name` (UCMC 32, NU 96,
+RUSH 17, MIMIC 13 levels entering the fit), but **every site except NU has a single `hospital_id`,
+so NU is the only site that can carry both variance components** — the rest report hospital as a
+structural zero.
+
+`nAGQ=0` (penalized IRLS) is the default for tractability — `nAGQ=1` (Laplace) took 306 s on
+MIMIC-anchoryears and did not finish in 25 min on NU. nAGQ=0 can understate variance components, so
+re-fit a single site with `nagq=1` before reporting a number. lme4 cannot do `nAGQ>1` with more than
+one grouping factor.
+
+Checked once, at UCMC / sepsis3 / lactate, where nAGQ=0 returned a boundary `tau2(location_name)`
+of 4.1e-14 with `singular = TRUE`: the nAGQ=1 refit (63.8 s, one grouping factor) returned exactly
+0.0 and the same all-zero BLUPs. **At that site the boundary zero is real, not an nAGQ=0 artifact** —
+and it is site-specific, since NU, RUSH and MIMIC all return non-zero unit variance at nAGQ=0.
+
+**Per-level conditional modes (BLUPs).** `fit_glmer.R` also returns `ranef(m, condVar = TRUE)`:
+each ICU unit's / hospital's shrunken deviation from the fixed-effect intercept and its conditional
+SD. glmer computes these while fitting, so this costs nothing extra; before they were discarded when
+R exited, which is why the pipeline could report `tau^2` but never each group's own position. They
+are what 14's caterpillar plots draw. If `condVar` fails the fit is kept and `random_effects` is
+simply absent, so every other consumer is unaffected.
+
+Each level also ships its UNADJUSTED counts — `n_patients`, `n_initiators`, and
+`n_initiators_le4h` (`CRUDE_HORIZON_HOURS` in `glmm_cloglog.py`) — so the crude rate and the
+Seymour-style unadjusted range can be formed downstream without patient-level data.
+
+`MIN_RE_LEVEL_N_PATIENTS` (05, default **10**) is the disclosure floor on the shared per-level rows:
+a level below it still contributes to the fit and to `tau^2`, but its own row is withheld and
+`n_levels_suppressed` records how many went. It is deliberately lower than `MIN_ICU_N_PATIENTS` /
+`MIN_HOSPITAL_N_PATIENTS` (30), which govern whether a group gets its own *fixed*-effect estimate
+and so must support fitting one; a random intercept needs no such guarantee, because a small level
+is shrunk almost all the way to the mean and is self-limiting.
+
+Outputs: `glmm_variance_components_<cohort>_<SITE>.csv` and
+`glmm_random_effects_<cohort>_<SITE>.csv` per site, and
+`glmm_variance_components_<cohort>.csv` pooled across sites by 08.
+
+## Coordinating site
+
+`uv run python code/run_coordinating_pipeline.py` (`--cohort`, `--steps`, `--windows`, `--models`,
+`--keep-going`, `--embed`, `--dry-run`; prints a per-site preflight first, now per window and per
+arm, so a site missing one arm's packet is visible before 08 pools a single-arm set).
+
+Window is the outer loop: each window's tree is finished before the next starts, because 12 reads
+what 07/08/09 wrote for the same window. Step 10 is window-independent by design (it plots every
+year and draws the main window as boundary lines) and runs once regardless.
+
+| Step | Script | What it does |
+|---|---|---|
+| 07 | `07_multisite_epi_plots.py` | Pools site aggregates from 04. Two versions: `clif` (CLIF sites, pooled) and `mimic` (CLIF sites light grey, MIMIC-all grey, MIMIC-anchoryears black; one PNG per MIMIC site for the group-coloured figures) |
+| 08 | `08_cross_site_variation_analysis.py` | Federated: site effect = cloglog hourly hazard of vasopressin for the reference patient (age 65, P/F 205, IMV, Cr 1.75, no RRT, plt 173, bili 0.9, GCS 7, NEE 0.163, + lactate 3.7 in the lactate arm — the initiator-weighted cross-site median at the initiation hour; `load_packets` rejects a packet anchored on anything else), DL pooling of CLIF sites (+ MIMIC-anchoryears version), variance attribution, P(vaso) vs NEE (one panel; the vs-time figure and the t grid are only produced when 05's time spline is on). Pooled patient-level GLM with site fixed effects (UCMC/NU/RUSH), Love plot, one coefficient table across all models |
+| 09 | `09_cohort_descriptives.py` | Patient flow diagram (arithmetic-checked), vasopressor combinations and co-vasopressor timing tables, and the location-profile heatmap (**CLIF sites only — MIMIC is excluded, so there is no `_with_mimic` variant of this figure**; patients at vasopressin initiation by ICU type: MAP, BUN, creatinine, GCS, SOFA, age, HR, temperature, time from meeting septic shock criteria to NE / vasopressin; row z-scores) |
+| 10 | `10_supplement_year_trends.py` | **Supplement:** vasopressin use, NEE in the hour before initiation, and time to initiation by year, across **all** years including those the main analysis excludes. Reads only `secular_trend_by_year.csv` per site → `output/cross_site_plots/<cohort>/supplement_year_trends_<cohort>[_with_mimic].png/.csv` |
+| 12 | `12_paper_figures_report.py` | The paper HTML: `output/paper_figures_report.html` (CLIF) and `..._with_mimic.html` (supplement) |
+| 13 | `13_table2_visualization.py` | Table 2 as figures. Needs patient-level data (UCMC/NU/RUSH); optional step (11 runs it too) |
+| 14 | `14_caterpillar_variation.py` | Caterpillar plots of risk-adjusted vasopressin initiation within 4 h at three nesting levels — ICU unit and hospital from the shrunken random intercepts in each packet, health system from EB-shrunken DL site effects. Refits nothing. Not part of `run_coordinating_pipeline.py`; run it by hand |
+| 11 | `11_manuscript_plots.py` | Re-runs 07/08/09/12/13 plotting with a hook that also saves the paper's figures at 500 DPI, transparent, each panel and legend separate → `output/manuscript_plots/<cohort>/` |
+| tbl | `export_tables_as_png.py` | PNGs of the report's tables (Chrome/Edge headless) |
+
+`model_diagnostics.py` is a helper module used by 05.
+
+## Output layout
+
+`<cohort>` below is the window-tagged directory: `sepsis3` under `--window main`,
+`sepsis3_allyears` under `--window all`. `<arm>` is `base` or `lactate`.
+
+```
+output/
+  patient_level_data_<SITE>/                   PHI, local only
+    glmm_work/<arm>/                           lme4 handoff scratch, per arm
+  upload_to_box_<SITE>/<cohort>/               aggregate-only: 02 + 04 output
+      epi_analysis/, plots/                      CSV/JSON + figures (arm-independent)
+      models/<arm>/                            05 output for one specification
+          site_variation_packet_<cohort>_<SITE>.json
+          coefficient_table_*, ward_intercepts_*, glmm_variance_components_*
+          glmm_random_effects_*                  per-level BLUPs + crude counts (14 reads these)
+          plots/, diagnostics/
+  cross_site_results/<cohort>/                 tables from 09
+      models/<arm>/                            tables from 08, 14
+  cross_site_plots/<cohort>/                   figures from 07, 09, 12, 13
+      models/<arm>/                            figures from 08, 14
+  manuscript_plots/<cohort>/<arm>/             500-DPI exports from 11 (+ tables*/ from export_tables_as_png)
+  table_export_html[_with_mimic][_allyears]_<arm>/
+  paper_figures_report[_with_mimic][_allyears]_<arm>.html
 ```
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `CLIF_DIR` | *(set per site)* | Root directory of CLIF parquet files |
-| `OUTPUT_ROOT` | *(set per site)* | Root for outputs |
-| `SITE_NAME` | *(set per site)*  | Site identifier used in output filenames |
-| `TRAJECTORY_HOURS` | 120 | Maximum trajectory length (hours) |
-| `NE_WINDOW_HOURS` | 24 | NE start (t=0) must fall within ±this many hours of the infection anchor |
-| `MIN_NE_RECORDS` | 2 | Minimum NE administration records required |
-| `LACTATE_THRESHOLD` | 2.0 | Lactate cutoff (mmol/L) — Sepsis-3 requires strictly greater than; Rhee requires greater than or equal to |
+08's outputs sit one level deeper than 07's and 09's because only 08 is arm-dependent. 12
+resolves each figure and table by looking in `models/<arm>/` first and falling back to the
+cohort level, so one report mixes this arm's site effects with the shared epi figures.
 
----
+Site sets: the CLIF version never includes MIMIC. The with-MIMIC version shows BOTH `MIMIC-all` and
+`MIMIC-anchoryears` as separate sites, but pooled numbers (DL, pooled columns, pooled curves) use only
+CLIF sites + `MIMIC-anchoryears`: `MIMIC-all` contains every `MIMIC-anchoryears` patient, so it is displayed and
+never pooled.
 
-## `01_clif_extract.py` — cohort identification
+## Tests
 
-### Design anchor
+`../tests/` unit-tests pieces of the 01 extraction (NE window, Rhee criteria, vasopressin timing).
 
-t=0 = first norepinephrine administration (≥`MIN_NE_RECORDS` NE records). Infection criteria are searched across the whole hospitalization; the resulting infection anchor must then sit within **±`NE_WINDOW_HOURS` of t=0**. The window is two-sided and inclusive (exactly 24 h apart qualifies), and a patient qualifies on *any* in-window anchor — candidates are filtered to the window first, then the earliest remaining becomes `infection_dttm`.
+## Temporary
 
-### Cohort 1: Sepsis-3 (CMS)
-
-| Criterion | Source | Window |
-|-----------|--------|--------|
-| CMS qualifying IV antibiotic | `medication_admin_intermittent` (`med_group == "CMS_sepsis_qualifying_antibiotics"`) | anywhere in hospitalization |
-| Blood buffy culture | `microbiology_culture` (`fluid_category == "blood_buffy"`, `method_category == "culture"`) | anywhere in hospitalization |
-| Abx + culture within 24h of each other → anchor = earlier of the pair | — | — |
-| **NE start within ±24h of the anchor** | `medication_admin_continuous` | ±24h of presumed infection |
-| Lactate > 2 mmol/L | `clif_labs` (`lab_category == "lactate"`) | ±24h of presumed infection |
-
-### Cohort 2: Rhee / CDC Adult Sepsis Event
-
-| Criterion | Source | Window / Logic |
-|-----------|--------|---------------|
-| Blood culture | `microbiology_culture` | **±24h of NE start**; earliest in-window culture is the anchor |
-| First qualifying IV abx within 2 calendar days of culture | `medication_admin_intermittent` | — |
-| ≥4 consecutive qualifying antibiotic calendar days (≤1-day gap allowed) OR course ends ≤1 day before discharge/death | `medication_admin_intermittent` | From first abx date |
-| Lactate ≥ 2 mmol/L | `clif_labs` (`lab_category == "lactate"`) | ±24h of NE start |
-
-### Cohort 3: Rhee / CDC ASE via clifpy
-
-`compute_ase(include_lactate=True, apply_rit=True)`, `sepsis == 1`. Episodes are restricted to those whose `blood_culture_dttm` is within ±24h of NE start; the earliest remaining episode is kept. Lactate ≥ 2 is one of six organ-dysfunction criteria (vasopressor, IMV, AKI, thrombocytopenia, hyperbilirubinemia, lactate), each reported as a non-exclusive `NOTE:` row in the filter counts.
-
-### Shared exclusion
-
-Patients whose ADT `location_category` at t=0 is an **OR / procedure room / procedural / PACU** are excluded from all three cohorts. This is the only hard exclusion beyond the cohort criteria.
-
-### Retained-and-flagged (NOT exclusions)
-
-| Situation | Handling |
-|-----------|----------|
-| Vasopressin before NE start | Retained. `vaso_before_traj` (24 h pre-window), `vaso_before_ne` (any lead time), and `vaso_to_ne_hours` record it; two `NOTE:` rows appear in the filter counts. `04_epi_analysis.py` reports the frequency and median/IQR lead time. |
-| NE = 0 at t=0 | Retained. t=0 *is* the first NE administration, so NE should never be 0 there — every violation is audited and attributed in `ne_zero_at_t0_diagnostic.csv` (see below). |
-
-### `ne_zero_at_t0_diagnostic.csv`
-
-Verifies the invariant `norepinephrine > 0` at `time_hour == 0` and classifies each violation, so the artifact is quantified rather than tolerated. One row per cause with `n_patients`, `n_total_patients`, `pct_of_patients`:
-
-| Cause | Meaning |
-|-------|---------|
-| `zero_dose_at_t0` | The anchoring MAR record itself carries dose 0 — an EHR "start" marker written before the actual rate. `add_ne_dose` gives zero-dose records a zero-length interval, so nothing overlaps hour 0. |
-| `dose_null_at_t0` | Anchoring record has a null `med_dose` and is dropped before dose intervals are built. |
-| `unit_conversion_failed` | Real non-zero dose, but clifpy could not convert the unit to mcg/kg/min (usually a missing weight or unrecognised `med_dose_unit`). The cohort anchor uses raw records while the feature dose uses converted ones, so conversion failures show up here. |
-| `anchor_record_missing` | No raw NE row at `first_norepi_time`. Should never occur; indicates the anchor and the feature build disagree about the source table. |
-| `unexplained` | A convertible, non-zero NE record exists at t=0 but the hourly mean is still 0 — a genuine bug in the interval-overlap logic. **Expected to be 0**; a non-zero count prints a WARNING. |
-
-### Phase A outputs: `cohort_*.parquet`
-
-Schema is fixed by `_COHORT_COLS`; columns absent at a site are dropped on write.
-
-| Column | Description |
-|--------|-------------|
-| `stay_id` | Hospitalization ID |
-| `hospital_death` | 1 if `discharge_category == "Expired"` or `death_dttm` is non-null |
-| `anchor_year_group` | Year of NE start |
-| `first_norepi_time` | Timestamp of first NE administration (= t=0) |
-| `trajectory_start` | Same as `first_norepi_time` |
-| `traj_hours` | Trajectory length (integer hours, capped at 120) |
-| `death_hour` | Hour of death within trajectory (NaN if survived) |
-| `traj_end_reason` | Which of death / ICU discharge / 120h cap bound the trajectory (tie-break: death > discharge > hour_cap) |
-| `age` | Age at admission |
-| `gender` | M / F |
-| `race` | `race_category`, overwritten with "Hispanic" when `ethnicity_category == "Hispanic"` |
-| `weight` | **First** recorded `weight_kg` of the hospitalization |
-| `sepsis_onset_sofa` | clifpy SOFA over the 24h window starting at NE start |
-| `initial_lactate` | First lactate in the cohort's lactate window |
-| `cci_score` | Charlson Comorbidity Index (clifpy `calculate_cci`, ICD-10-CM); NaN if `clif_hospital_diagnosis.parquet` absent |
-| `infection_dttm` | Infection anchor — presumed-infection time (sepsis3) or blood-culture time (both Rhee variants) |
-| `vaso_before_traj` | 1 if vasopressin in the 24h immediately before t=0 (prior-vaso group) |
-| `vaso_before_ne` | 1 if the first vasopressin precedes t=0 at **any** lead time (superset of `vaso_before_traj`) |
-| `vaso_to_ne_hours` | t=0 − `first_vaso_time`, in hours. Positive = vasopressin started before NE |
-| `first_vaso_time` | First vasopressin administration **anywhere in the hospitalization** (NaT if never) |
-| `first_vaso_time_pretraj` | First vasopressin inside the 24h pre-t=0 window only (NaT otherwise) — the episode adjacent to NE start |
-| `location_category` / `location_type` | ADT location at t=0 |
-| `hospital_id` / `hospital_type` | ADT hospital identifier and academic/community type at t=0 (if present in source data) |
-| `location_category_end` / `location_type_end` | ADT location at `trajectory_end` (last ADT row entered on or before it) |
-| `icu_los_days` | ICU LOS (days) — full ICU stay, independent of the trajectory window/cap |
-| `hospital_los_days` | Hospital LOS (days) — full hospitalization, independent of the trajectory window/cap |
-| `cvc_during_hosp` | 1 if a qualifying CVC was billed any time during the hospitalization |
-| `first_cvc_dttm` | Timestamp of first qualifying CVC procedure (NaT if none) |
-| `cvc_before_ne_start` | 1 if `first_cvc_dttm` < `first_norepi_time` |
-| `comorbid_cirrhosis` | Present-on-admission ICD-10-CM cirrhosis flag |
-| `comorbid_liver_disease` | Broader chronic liver disease flag — Table 1 descriptives only, **not** a model fixed effect (overlaps cirrhosis) |
-| `comorbid_liver_nocirrh` | `comorbid_liver_disease AND NOT comorbid_cirrhosis` — the non-collinear version used in models |
-| `comorbid_cad` | Chronic ischemic heart disease (I25) |
-| `comorbid_aortic_stenosis` | Aortic stenosis (rheumatic, non-rheumatic, congenital) |
-| `comorbid_carotid_stenosis` | Carotid artery occlusion/stenosis (I65.2) |
-
-CVC detection covers only **CPT 36556** (non-tunneled CVC) and **ICD-10-PCS 02HV33Z** (SVC infusion device insertion) from `clif_patient_procedures.parquet` — tunneled lines, implanted ports, and PICCs are not captured. Comorbidity flags use `poa_present == 1`; if `poa_present` is entirely null the script falls back to all ICD-10-CM diagnoses and prints a NOTE, so pre-existing and ICU-acquired conditions cannot be distinguished at that site.
-
-Filter counts CSVs are written separately per cohort: `cohort_filter_counts_sepsis3.csv`, `cohort_filter_counts_rhee.csv`, and `cohort_filter_counts_rhee_clifpy.csv`. All three are written after the NE=0 verification step, so counts match the saved parquet files.
-
-### Phase B outputs: `features.parquet`
-
-One row per patient-hour for the **union** of all three cohorts. Downstream scripts join with a `cohort_*.parquet` to restrict to one cohort.
-
-| Column | Source | Aggregation |
-|--------|--------|-------------|
-| `norepinephrine` | Continuous meds (mcg/kg/min) | Mean dose over hour; 0 if no record |
-| `vaso_dose` | Continuous meds (u/min) | Mean dose over hour; 0 if no record |
-| `nee` | NE×1 + Epi×1 + Phe×0.1 + Dopa×0.01 + AngII×10 + Vaso×2.5 | **Sum** of time-overlapping contributions |
-| `epinephrine`, `phenylephrine`, `dopamine`, `angiotensin ii` | Continuous meds | Mean dose per hour; 0 if no record |
-| `action_vaso` | Binary: `vaso_dose > 0` | — |
-| `mbp` | Vitals (`map`) | **Mean** over hour |
-| `heart_rate`, `spo2`, `temperature` (`temp_c`), `respiratory_rate` | Vitals | Last value in hour |
-| `ventil` | Respiratory support (`device_category == "IMV"`) | 1 if any record in hour |
-| `device_category`, `fio2_set` | Respiratory support | Last in hour, then forward-filled per patient (persistent settings) |
-| `p_f_ratio` | `po2_arterial / fio2_set` | Computed only where po2 ∈ [0,700] and fio2 ∈ [0.21,1.0]; NaN otherwise |
-| `rrt` | `clif_crrt_therapy` (CRRT only — intermittent HD is **not** included) | 1 if any record in hour |
-| `steroid` | Intermittent meds (hydrocortisone, etc.) | 1 if given this or prior hour |
-| `fluids` | Continuous meds (`fluids_electrolytes`, ml/hr or ml/kg/hr) | Rate × overlap hours (mL), summed |
-| `bun`, `creatinine`, `lactate`, `wbc`, `platelet`, `hemoglobin`, `bilirubin`, `po2_arterial` | Labs | Last observed **at any point up to end of hour** (carries forward across the trajectory) |
-| `gcs` | Patient assessments (`gcs_total`) | Last observed up to end of hour; NaN if table absent |
-| `sofa` | clifpy (per patient) | Single value broadcast to all hours — **not** time-varying |
-| `norepi_explicitly_stopped` | MAR stop action or dose=0 | 1 if any cessation event in hour |
-| `vaso_explicitly_stopped` | MAR stop action or dose=0 | 1 if any cessation event in hour |
-| `ne_mar_action` / `vaso_mar_action` | `mar_action_group`, falling back to `mar_action_name` | Last action string in hour; NaN-filled if column absent |
-| `urine_output` | **Hardcoded 0.0** — placeholder, never populated | — |
-| `death` | From cohort `death_hour` | 1 at the hour of death; 0 otherwise |
-
----
-
-## `04_epi_analysis.py` analyses
-
-| ID | Name | Description |
-|----|------|-------------|
-| 0 | Time-to-vaso by pre-vaso NEE bin | Cumulative incidence of vasopressin initiation, stratified by max NEE before vaso start |
-| 1 | KM survival by pre-vaso NEE bin | Kaplan–Meier survival curves, 7 NEE-dose strata |
-| 1.5 | KM ever vs never vaso | Kaplan–Meier survival — ever-vaso vs never-vaso |
-| 2B | NEE vs vaso proportion | Proportion of patient-hours on vasopressin by NEE bin |
-| 3 | Feature distributions by NEE × vaso | Boxplots of clinical features per NEE bin × ever/never vaso |
-| 4a | Time-to-vaso histogram | Distribution of first vasopressin hour |
-| 4d | Waiting time histograms | Hours above NE/lactate/MAP thresholds before vasopressin |
-| 5A–5E | Patient profile by NEE | Features at initiation by NEE quartile; rate of change; time-of-day |
-| 13 | Vasopressor combinations | `vasopressor_combinations.csv` — any-use, single-agent, first-agent, and pairwise co-use counts per drug |
-| 13b | Vasopressor timing | `vaso_timing_summary.csv` — per co-drug n and median [IQR] hours relative to vasopressin start |
-
-### `vaso_timing_summary.csv` — sign convention and the NE rows
-
-Rows are `drug` × `direction` (`before` / `after` / `all`) with `n`, `suppressed`, `median_h`, `q25_h`, `q75_h`, `basis`. The delta is always **first co-drug dose − first vasopressin dose**, so negative = co-drug started before vasopressin. `direction` is relative to vasopressin: `before` holds the negative deltas, `after` the positive ones. Cells with n < 11 are suppressed.
-
-`basis` distinguishes how the delta was measured:
-
-- `hourly_grid` (PHENYL, DOPA, EPI, ANGII) — from `features.time_hour`, which begins at t=0 = NE start.
-- `cohort_timestamps` (NE) — from `first_norepi_time` and `first_vaso_time` in the cohort parquet, covering the whole hospitalization.
-
-The NE rows must use cohort timestamps: on the hourly grid the first NE hour is 0 for essentially every patient, so a grid-based NE row is degenerate and **structurally cannot see vasopressin that started before NE**. With cohort timestamps the NE rows read as:
-
-| Row | Meaning |
-|-----|---------|
-| `drug=NE, direction=before` | NE first, then vasopressin — the usual order. `median_h` is negative. |
-| `drug=NE, direction=after` | **Vasopressin given before NE.** `n` = how many patients, `median_h`/`q25_h`/`q75_h` = the lead time in hours. |
-| `drug=NE, direction=all` | All vasopressin recipients; also the denominator for the two rows above. |
-
-Denominators are vasopressin recipients. Note that `09_cross_site_vasopressin_analysis.py` computes its percentages against `n_any_use` for VASO from `vasopressor_combinations.csv`, which counts on-grid vasopressin exposure — a patient whose vasopressin started and stopped entirely before t=0 is in the numerator but not that denominator.
-
-ICC/hazard/effects models → **`05_site_variation_analysis.py`**
-
-## `05_site_variation_analysis.py` analyses
-
-| Analysis | Model | Output |
-|----------|-------|--------|
-| Approach 1 — fixed-effects intercept comparison | Shared logistic spec (`vaso_on ~ age + resp/renal/coag/liver/neuro components + rcs(NEE,4) + rcs(time,4)`), refit independently per site | Site-specific intercepts; P(vasopressor) for a reference patient at each site |
-| Approach 2 — time/dose-varying probability | Per-site coefficients, all components but one held at reference values | P(vaso_on) vs. time; P(vaso_on) vs. NEE dose |
-| Mixed-effects pooling | DL random-effects meta-analysis of site intercepts; pooled logistic GLM with site dummies; optional GLMM with site random intercept | τ², ICC, MOR; forest plot |
-| Approach 3 — ward/hospital variance decomposition | Same fixed-effects + DL pooling technique applied within-site across ICU/ward type and hospital_id | 4-level (patient/ward/hospital/site) variance decomposition; JSON packet |
-
-Note: the pooled GEE logistic across directly-accessible sites (coordinating-site step) lives in `08_cross_site_variation_analysis.py`, not here.
-
-## `06_eligible_untreated_analysis.py` analyses
-
-Fixed eligibility threshold: norepinephrine ≥ **0.15 µg/kg/min** (raw NE dose, not NEE). Patients are split into four groups based on peak NE and vasopressin receipt.
-
-**4-group classification:**
-
-| Group | Criterion |
-|-------|-----------|
-| `high_ne_ever_vaso` | Peak NE ≥ 0.15 µg/kg/min AND received vasopressin |
-| `high_ne_never_vaso` | Peak NE ≥ 0.15 µg/kg/min AND never received vasopressin ← primary interest |
-| `low_ne_ever_vaso` | Peak NE < 0.15 µg/kg/min AND received vasopressin |
-| `low_ne_never_vaso` | Peak NE < 0.15 µg/kg/min AND never received vasopressin |
-
-**Mechanism classification** (priority order) within `high_ne_never_vaso`:
-
-| Mechanism | Definition |
-|-----------|-----------|
-| `comfort_care` | Goals-of-care limitation at/before first high-NE hour (from `clif_code_status.parquet`) |
-| `too_brief` | Died within 4 h of first high-NE hour |
-| `map_recovered` | MAP ≥ 65 sustained ≥ 2 h after first high-NE hour (without vasopressin) |
-| `unexpectedly_untreated` | None of the above |
-
-**Outputs per cohort:**
-
-| File | Description |
-|------|-------------|
-| `{site}_{cohort}_four_group_distribution.png` | Stacked bar: % of patients by 4-group classification |
-| `{site}_{cohort}_mechanism_breakdown.png` | Stacked bar: mechanism breakdown within `high_ne_never_vaso` |
-| `{site}_{cohort}_map_recovery_wait.png` | Histogram of hours until MAP recovery for `map_recovered` patients |
-| `{site}_{cohort}_smd_love.png` | Love plot: SMD between `unexpectedly_untreated` vs `high_ne_ever_vaso` |
-| `{site}_{cohort}_eligible_duration.png` | Violin: hours in high-NE state by mechanism |
-| `{site}_{cohort}_eligible_untreated_summary.csv` | One row with all N counts and rates |
-| `{site}_{cohort}_group_comparison_ne015.csv` | Feature comparison: `high_ne_ever_vaso` vs `high_ne_never_vaso` |
+`tmp_legacy_site_adapter.py` converts the outputs of the OLD per-site pipeline (Emory, OHSU, Sunnybrook, UCSF) into the
+current layout (`cohort_tables.json`, `never_vaso_mortality.csv`, a partial `initiation_profile_by_icu.csv`) so those
+sites appear in the report tables. **Delete it, and the files it wrote, once those sites rerun the current 01 / 02 / 04 / 05.**
+Each converted site has an `_legacy_adapter_note.txt` listing what was converted and what is still missing.

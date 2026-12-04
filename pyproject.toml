@@ -5,7 +5,8 @@ description = "Federated multi-site analysis of vasopressin initiation patterns 
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "clifpy>=0.3.9",
+    # 0.5.0 is the floor: 01 imports clifpy.utils.ase.compute_ase for the Rhee-clifpy cohort.
+    "clifpy>=0.5.0",
     "pandas>=2.0.0",
     "numpy>=2.0.0",
     "pyarrow>=10.0.0",
@@ -14,7 +15,8 @@ dependencies = [
     "scipy>=1.10.0",
     "polars>=0.20.0",
     "statsmodels>=0.14.0",
-    "lifelines>=0.27.0",
+    "jinja2>=3.1.6",
+    "lifelines>=0.30.0",
 ]
 
 # MIMIC-IV extraction only (code/mimic_extract.py); CLIF sites don't need these.
@@ -22,7 +24,6 @@ dependencies = [
 [project.optional-dependencies]
 mimic = [
     "duckdb>=0.9.0",
-    "jinja2>=3.0.0",
 ]
 
 [tool.uv]
