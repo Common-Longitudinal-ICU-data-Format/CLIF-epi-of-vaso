@@ -12,6 +12,67 @@ Characterize clinician vasopressin initiation behavior across sites — baseline
 
 Feature-threshold decision-rule identification, optimal-threshold testing, and subphenotype/subgroup analysis (formerly part of this repo, before its own renumbering) have moved to the sibling **CLIF-OPT-VASO** repo, which shares this repo's extraction scripts (01/01b) as a starting point.
 
+## Software prerequisites
+
+Install both before running anything. **R is not optional** — step 05's primary model is fitted
+in R, and without it your site silently falls back to a reduced model and cannot contribute to
+the variance-decomposition analysis.
+
+### Python ≥ 3.10
+
+Managed by [uv](https://docs.astral.sh/uv/); `uv sync` reads `requires-python` from
+`pyproject.toml` and provisions a suitable interpreter, so no manual Python install is needed.
+Validated on 3.10 and 3.13. Not using uv? Create a 3.10+ environment and install from
+`pyproject.toml` yourself — but `uv.lock` pins exact, reproducible versions, so prefer `uv sync`.
+
+### R ≥ 4.0 with `lme4`
+
+Step 05 fits the site model as a cloglog **mixed** model (random intercepts for ICU unit and
+hospital) via `lme4::glmer`, called from `code/glmm_cloglog.py` through `code/fit_glmer.R`.
+There is no Python equivalent — statsmodels has no binomial GLMM that supports a cloglog link
+with identified variance components (see [`code/README.md`](code/README.md) §"The site GLMM").
+
+Install R:
+
+| Platform | |
+|---|---|
+| **Windows** | https://cran.r-project.org/bin/windows/base/ — no PATH changes needed; `lme4` installs as a prebuilt binary |
+| **macOS** | https://cran.r-project.org/bin/macosx/ (or `brew install r`) |
+| **Linux** | `sudo apt install r-base` (Debian/Ubuntu), `sudo dnf install R` (Fedora/RHEL), or https://posit.co/download/r/ |
+
+Then install the package, from R / RStudio or the command line:
+
+```r
+install.packages("lme4", repos = "https://cloud.r-project.org")
+```
+
+On Linux, `lme4` compiles from source and needs a toolchain first
+(`sudo apt install build-essential libxml2-dev`). Windows and macOS use prebuilt binaries.
+
+Verify that **the pipeline itself** can find it — this uses the same search the scripts do, so
+it is the check that matters:
+
+```bash
+uv run python -c "import sys; sys.path.insert(0,'code'); import glmm_cloglog as g; print(g.find_rscript() or 'NOT FOUND')"
+```
+
+It should print the path to an `Rscript`. (A bare `Rscript -e 'library(lme4)'` only works if R
+is on your PATH, which it often is not on Windows — that failing does **not** mean the pipeline
+cannot find R.)
+
+**R does not need to be on your PATH.** The pipeline also checks `RSCRIPT_PATH`, `R_HOME`, the
+Windows registry, and the standard install roots on each platform
+(`C:\Program Files\R\R-*`, `/Library/Frameworks/R.framework`, `/opt/homebrew/bin`,
+`/usr/lib/R/bin`, `/opt/R/*`). If your R lives somewhere unusual, point at it explicitly:
+
+```bash
+export RSCRIPT_PATH=/your/path/to/Rscript     # Windows: set RSCRIPT_PATH=C:\path\to\Rscript.exe
+```
+
+**If step 05 prints `GLMM SKIPPED`, stop and tell the coordinating site before sharing your
+upload folder** — that run is missing the primary model. A successful fit prints
+`[glmm] lme4: location_name=<n>, ...` followed by `tau2[...] ICC=... MHR=...` per grouping factor.
+
 ## Required CLIF tables and fields
 
 The following tables are required:
@@ -61,11 +122,16 @@ cp config/config.example.py config/config.py
 
 The scripts create per-site subfolders under `<OUTPUT_ROOT>/output/` automatically. See [`config/README.md`](config/README.md) for details.
 
-### 2. Set up the Python environment
+### 2. Set up the environment
 
 ```bash
 uv sync
+# Confirm the pipeline can find R + lme4 (required by step 05):
+uv run python -c "import sys; sys.path.insert(0,'code'); import glmm_cloglog as g; print(g.find_rscript() or 'NOT FOUND')"
 ```
+
+The second command must print a path, not `NOT FOUND`. See
+[Software prerequisites](#software-prerequisites) above if either fails.
 
 ### Running the steps
 

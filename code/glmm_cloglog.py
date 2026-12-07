@@ -67,37 +67,97 @@ CRUDE_HORIZON_HOURS = 4
 # Probe that prints a sentinel only when lme4 is present in that R library.
 _LME4_PROBE = "suppressMessages(library(lme4)); cat(\"HAVE_LME4\")"
 
+# Holds the resolved Rscript, or a single None once the search has failed, so a machine
+# without R probes the candidate list once per process rather than once per (arm, cohort) --
+# `05 --cohort both --model both` calls fit_site_glmm six times.
 _R_CACHE: list = []
+
+# Where to look for Rscript when it is NOT on PATH, per sys.platform. Installing R without
+# putting it on PATH is the norm, not an edge case: the CRAN macOS installer only populates
+# /Library/Frameworks, Posit's Linux builds install under /opt/R/<version>, and Homebrew's
+# bin is routinely missing from a non-login shell's PATH. Globs are expanded newest-first.
+# Any platform not listed here (freebsd, etc.) uses the Linux list.
+_RSCRIPT_GLOBS = {
+    "win32": [
+        "C:/Program Files/R/R-*/bin/x64/Rscript.exe",
+        "C:/Program Files/R/R-*/bin/Rscript.exe",
+        "C:/Program Files/R/R-*/bin/i386/Rscript.exe",
+    ],
+    "darwin": [
+        "/Library/Frameworks/R.framework/Resources/bin/Rscript",
+        "/Library/Frameworks/R.framework/Versions/*/Resources/bin/Rscript",
+        "/opt/homebrew/bin/Rscript",          # Homebrew, Apple silicon
+        "/usr/local/bin/Rscript",             # Homebrew, Intel
+        "/opt/local/bin/Rscript",             # MacPorts
+    ],
+    "linux": [
+        "/usr/lib/R/bin/Rscript",             # Debian/Ubuntu r-base
+        "/usr/local/lib/R/bin/Rscript",       # source build
+        "/opt/R/*/bin/Rscript",               # Posit / RStudio official builds
+        "/usr/local/bin/Rscript",
+        "/usr/bin/Rscript",
+    ],
+}
+
+
+def _rscript_candidates() -> list:
+    """Every plausible Rscript path on this machine, best guess first."""
+    import glob as _glob
+    import os
+    import shutil
+    import sys
+
+    cands: list = []
+
+    def _add(p) -> None:
+        p = Path(p)
+        if p not in cands:
+            cands.append(p)
+
+    # 1. Explicit override. The one thing a site can always do when the search fails, and the
+    #    only mechanism that works identically on all three platforms.
+    if os.environ.get("RSCRIPT_PATH"):
+        _add(os.environ["RSCRIPT_PATH"])
+    # 2. PATH (the only branch that used to work off Windows).
+    which = shutil.which("Rscript")
+    if which:
+        _add(which)
+    # 3. R_HOME, set by RStudio and by `module load R` on HPC.
+    if os.environ.get("R_HOME"):
+        _exe = "Rscript.exe" if sys.platform == "win32" else "Rscript"
+        _add(Path(os.environ["R_HOME"]) / "bin" / _exe)
+    # 4. Windows registry.
+    if sys.platform == "win32":
+        try:
+            out = subprocess.run(
+                ["reg", "query", r"HKLM\SOFTWARE\R-core\R", "/v", "InstallPath"],
+                capture_output=True, text=True, timeout=15)
+            for ln in out.stdout.splitlines():
+                if "InstallPath" in ln:
+                    root = Path(ln.split("REG_SZ")[-1].strip())
+                    _add(root / "bin" / "x64" / "Rscript.exe")
+                    _add(root / "bin" / "Rscript.exe")
+        except Exception:
+            pass
+    # 5. Platform install roots.
+    for pattern in _RSCRIPT_GLOBS.get(sys.platform, _RSCRIPT_GLOBS["linux"]):
+        for hit in sorted(_glob.glob(pattern), reverse=True):
+            _add(hit)
+    return cands
 
 
 def find_rscript():
-    """Locate Rscript.exe: PATH, the R-core registry key, then the usual install roots.
+    """Locate an Rscript whose library has lme4: override, PATH, R_HOME, then install roots.
 
     Prefers an R whose library actually has lme4. A machine can carry several R versions with
     the package installed for only some of them, so picking the newest would silently fail.
+    Returns None if no candidate has lme4; set RSCRIPT_PATH to point at one explicitly.
     """
     if _R_CACHE:
         return _R_CACHE[0]
-    import shutil
 
-    cands = []
-    which = shutil.which("Rscript")
-    if which:
-        cands.append(Path(which))
-    try:
-        out = subprocess.run(
-            ["reg", "query", r"HKLM\SOFTWARE\R-core\R", "/v", "InstallPath"],
-            capture_output=True, text=True, timeout=15)
-        for ln in out.stdout.splitlines():
-            if "InstallPath" in ln:
-                root = Path(ln.split("REG_SZ")[-1].strip())
-                cands += [root / "bin" / "x64" / "Rscript.exe", root / "bin" / "Rscript.exe"]
-    except Exception:
-        pass
-    for root in sorted(Path(r"C:/Program Files/R").glob("R-*"), reverse=True):
-        cands += [root / "bin" / "x64" / "Rscript.exe", root / "bin" / "Rscript.exe"]
-
-    for c in cands:
+    tried = []
+    for c in _rscript_candidates():
         if not c.exists():
             continue
         try:
@@ -106,8 +166,14 @@ def find_rscript():
             if "HAVE_LME4" in r.stdout:
                 _R_CACHE.append(c)
                 return c
-        except Exception:
-            continue
+            tried.append(f"{c} (no lme4)")
+        except Exception as exc:
+            tried.append(f"{c} ({type(exc).__name__})")
+    # Say which R installations were found and rejected. "no R with lme4" on a machine that
+    # plainly has R is otherwise impossible to act on.
+    if tried:
+        print("  [glmm] R found but unusable: " + "; ".join(tried))
+    _R_CACHE.append(None)
     return None
 
 
@@ -212,8 +278,10 @@ def fit_site_glmm(ph: pd.DataFrame, X: np.ndarray, col_names: list, site: str,
 
     rs = find_rscript()
     if rs is None:
-        print("  [glmm] no R installation with lme4 found — skipped "
-              "(install R + lme4 to enable the GLMM)")
+        print("  [glmm] *** no R installation with lme4 found — GLMM SKIPPED, this site will "
+              "fall back to the fixed-effects GLM and cannot contribute to the variance "
+              "decomposition. Install R and run install.packages(\"lme4\"); if R is installed "
+              "somewhere unusual, set RSCRIPT_PATH to its Rscript. ***")
         return None
 
     work_dir.mkdir(parents=True, exist_ok=True)
