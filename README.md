@@ -205,21 +205,6 @@ where `<arm>` is `base` or `lactate`. The coordinating site reads the packet fro
 **Share only `output/upload_to_box_<SITE>/`** with the coordinating site. This folder contains no
 patient-level data.
 
-### 8. (Coordinating site) Caterpillar plots of between-group variation
-
-```bash
-uv run python code/14_caterpillar_variation.py --cohort sepsis3 --model lactate
-```
-
-Draws risk-adjusted P(vasopressin within 4 h) for the reference patient as a ranked
-dot-and-whisker plot at three nesting levels — **ICU unit**, **hospital** and **health
-system** — from the shrunken random intercepts each site's packet already carries. Refits
-nothing and reads no patient-level data.
-
-Needs packets written by a version of 05 that exports `per_site_random_effects`; a site
-that has not re-run contributes to the health-system panel only, and the script says so.
-
-See [`code/README.md`](code/README.md) for full script documentation.
 
 ## Output structure
 
