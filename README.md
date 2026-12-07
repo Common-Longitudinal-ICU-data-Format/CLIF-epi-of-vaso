@@ -104,7 +104,7 @@ re-extracting.
 ### 4. Run the federated summary (step 02)
 
 ```bash
-uv run python code/02_site_summary.py --cohort sepsis3
+uv run python code/02_site_summary.py
 ```
 
 Writes the aggregate tables — filter counts, split counts, Table 1, features at initiation
@@ -115,7 +115,7 @@ Repeat with `--cohort rhee` and `--cohort rhee_clifpy`.
 ### 5. Run the epidemiological analysis (step 04)
 
 ```bash
-uv run python code/04_epi_analysis.py --cohort sepsis3
+uv run python code/04_epi_analysis.py
 ```
 
 Writes aggregate CSVs to `output/upload_to_box_<SITE>/<cohort>/epi_analysis/` and figures to
