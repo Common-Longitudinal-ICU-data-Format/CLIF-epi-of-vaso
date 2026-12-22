@@ -1,11 +1,11 @@
 # ═══════════════════════════════════════════════════════════════════════════
-# This repo ships ONLY what a participating site needs to run the per-site
-# pipeline (steps 01 -> 02 -> 04 -> 05) and hand back its upload folder.
-# Coordinating-site scripts (07-14), orchestrators, and scratch work stay local.
+# COORDINATING-SITE BRANCH. Everything the per-site branch (main) ships, PLUS the
+# coordinating-site scripts: the two orchestrators (run_pipeline.py,
+# run_coordinating_pipeline.py) and every numbered script they call (07-14).
+# Scratch work, docs/, archive/ and tests/ stay local.
 #
 # code/ is a WHITELIST: everything is ignored unless un-ignored below. When a
-# per-site script gains a new local import, add the file here or remote sites
-# will clone a repo that cannot run.
+# script gains a new local import, add the file here.
 # ═══════════════════════════════════════════════════════════════════════════
 
 # ── Data — never commit patient data ──
@@ -37,10 +37,23 @@ code/*
 !code/model_diagnostics.py
 !code/glmm_cloglog.py
 !code/fit_glmer.R
+# coordinating-site orchestrators
+!code/run_pipeline.py
+!code/run_coordinating_pipeline.py
+# coordinating-site steps (called by run_coordinating_pipeline.py; 11 re-runs 07/08/09/12/13)
+!code/07_multisite_epi_plots.py
+!code/08_cross_site_variation_analysis.py
+!code/09_cohort_descriptives.py
+!code/10_supplement_year_trends.py
+!code/11_manuscript_plots.py
+!code/12_paper_figures_report.py
+!code/13_table2_visualization.py
+!code/14_caterpillar_variation.py
+!code/export_tables_as_png.py
 # script documentation
 !code/README.md
 
-# ── Coordinating-site-only and superseded material ──
+# ── Superseded / local-only material ──
 archive/
 docs/
 tests/
