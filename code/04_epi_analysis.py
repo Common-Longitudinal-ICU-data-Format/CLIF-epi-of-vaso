@@ -55,6 +55,7 @@ if str(Path(__file__).parent) not in sys.path:
 import year_window as _yw
 import analysis_variants as _av
 import pipeline_log as plog
+import small_cells as sc
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
@@ -250,8 +251,11 @@ COHORT_DIR = _av.cohort_dir_name(COHORT_NAME, WINDOW)
 
 OUT_DIR  = OUTPUT_ROOT / "output" / f"upload_to_box_{SITE_NAME}" / COHORT_DIR / "epi_analysis"
 PLOT_DIR = OUT_DIR.parent / "plots"          # all figures for this site/cohort
+# Figures with one point per patient stay on site (patient-level folder), never in the upload.
+LOCAL_PLOT_DIR = PATIENT_LEVEL_DIR / "plots" / COHORT_DIR
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 PLOT_DIR.mkdir(parents=True, exist_ok=True)
+LOCAL_PLOT_DIR.mkdir(parents=True, exist_ok=True)
 
 SITE_LOWER = SITE_NAME.lower()
 
@@ -528,11 +532,12 @@ print(f"  {len(ever_vaso_ids):,} ever-vaso ({len(ever_vaso_ids)/len(cohort):.1%}
 _nv = pat[pat["ever_vaso"] == 0]
 _nv_n    = len(_nv)
 _nv_died = int(_nv["hospital_death"].sum()) if "hospital_death" in _nv.columns else 0
-pd.DataFrame([{
+sc.suppress(pd.DataFrame([{
     "n_never_vaso": _nv_n,
     "n_died":       _nv_died,
     "n_survived":   _nv_n - _nv_died,
-}]).to_csv(OUT_DIR / "never_vaso_mortality.csv", index=False)
+}]), ["n_never_vaso", "n_died", "n_survived"],      # died + survived = n: blank both together
+    derived=["n_died", "n_survived"]).to_csv(OUT_DIR / "never_vaso_mortality.csv", index=False)
 print(f"  Saved never_vaso_mortality.csv "
       f"({_nv_n:,} never-vaso: {_nv_n - _nv_died:,} survived, {_nv_died:,} died)")
 
@@ -659,10 +664,14 @@ _tbl_vars_bin = {
     "hospital_death": "Hospital mortality",
 }
 
+def _n_lbl(n):
+    return f"n<{sc.MIN_CELL}" if sc.is_small(n) else f"n={n}"
+
+
 _grp_specs_05 = [
-    ("vaso_first",       f"Vaso first (n={_n_vf})"),
-    ("ne_first_then_vaso", f"NE first → vaso (n={_n_nfv})"),
-    ("never_vaso",       f"Never vaso (n={_n_nv})"),
+    ("vaso_first",       f"Vaso first ({_n_lbl(_n_vf)})"),
+    ("ne_first_then_vaso", f"NE first → vaso ({_n_lbl(_n_nfv)})"),
+    ("never_vaso",       f"Never vaso ({_n_lbl(_n_nv)})"),
 ]
 _grp_dfs_05 = {lbl: pat[pat["vaso_group"] == grp] for grp, lbl in _grp_specs_05}
 
@@ -677,12 +686,12 @@ for var, label in _tbl_vars_cont.items():
             row[lbl] = "—"
     _tbl_rows_05.append(row)
 
-_SUPPRESS_K_05 = 11
+_SUPPRESS_K_05 = sc.MIN_CELL
 for var, label in _tbl_vars_bin.items():
     row = {"Variable": label}
     for lbl, gdf in _grp_dfs_05.items():
         col = gdf[var].dropna() if var in gdf.columns else pd.Series(dtype=float)
-        if len(gdf) < _SUPPRESS_K_05:
+        if len(gdf) < _SUPPRESS_K_05 or sc.is_small(col.sum()):
             row[lbl] = f"n<{_SUPPRESS_K_05}"
         elif len(col) > 0:
             row[lbl] = f"{col.mean():.1%} ({int(col.sum())}/{len(gdf)})"
@@ -700,7 +709,7 @@ if "traj_end_reason" in pat.columns:
                 _col = gdf["traj_end_reason"].dropna() if "traj_end_reason" in gdf.columns else pd.Series()
                 _n = int((_col == _reason).sum())
                 _pct = _n / len(gdf) if len(gdf) > 0 else 0
-                row[lbl] = f"{_pct:.1%} ({_n})"
+                row[lbl] = f"n<{_SUPPRESS_K_05}" if sc.is_small(_n) else f"{_pct:.1%} ({_n})"
         _tbl_rows_05.append(row)
 
 _compare_df_05 = pd.DataFrame(_tbl_rows_05)
@@ -866,9 +875,9 @@ if _has_timing:
 </style></head><body>
 <h1>{SITE_NAME} — Who Receives Vasopressin Before NE?</h1>
 <p class="meta">Cohort: {COHORT_NAME} &nbsp;|&nbsp;
-  Vaso-first: {_n_vf} &nbsp;|&nbsp;
-  NE-first → vaso: {_n_nfv} &nbsp;|&nbsp;
-  Never-vaso: {_n_nv}</p>
+  Vaso-first: {_n_lbl(_n_vf)} &nbsp;|&nbsp;
+  NE-first → vaso: {_n_lbl(_n_nfv)} &nbsp;|&nbsp;
+  Never-vaso: {_n_lbl(_n_nv)}</p>
 <h2>Group comparison (median [IQR] or % (n/N))</h2>
 {_tbl_html}
 <h2>Population-level timing of drug starts relative to infection onset (x = 0)</h2>
@@ -889,6 +898,8 @@ if _has_timing:
     ]:
         _sub_g = pat[pat["vaso_group"].isin(_grp_codes)]
         _n_total_g = len(_sub_g)
+        if sc.is_small(_n_total_g):
+            continue
         for _evt_col, _evt_label in [("_h_ne_inf", "ne_start"), ("_h_vaso_inf", "vaso_start")]:
             _vals_g = _sub_g[_evt_col].dropna()
             _vals_g = _vals_g[_vals_g.between(-72, 168)]
@@ -902,7 +913,8 @@ if _has_timing:
                     "count":          int(_cnt),
                     "n_patients":     _n_total_g,
                 })
-    pd.DataFrame(_timing_rows).to_csv(OUT_DIR / "timing_infection_hist.csv", index=False)
+    sc.suppress(pd.DataFrame(_timing_rows), ["count"]).to_csv(
+        OUT_DIR / "timing_infection_hist.csv", index=False)
     print("  Saved timing_infection_hist.csv")
 else:
     print("  Timing plot skipped — infection_dttm not available in cohort parquet")
@@ -1323,7 +1335,7 @@ _comp_avail = [c for c in _COMP_COLS if c in features.columns]
 # the hours before their first vasopressin hour, or the whole trajectory for patients who
 # never received it -- so the same categories apply to both groups. A patient falls in
 # exactly one combination, so the four blocks partition every NE-initiating patient.
-_PS_MIN_CELL = 11
+_PS_MIN_CELL = sc.MIN_CELL
 # Dose-floor variants of the same crosstab. None keeps every NE initiator; a float keeps only
 # patients whose PEAK NEE during the pre-vasopressin window exceeded that value -- i.e. whose
 # shock was severe enough to reach that dose before the vasopressin decision was made. The
@@ -1497,7 +1509,8 @@ if _comp_avail and len(ever_vaso_ids) > 0:
             # NEE-equivalent contribution per drug) — lets the coordinating site
             # pool this across sites the same n-weighted way it already pools the
             # KM curves, instead of only ever showing this PNG per-site.
-            _dose_time_df[["rel_hour", "n"] + [f"nee_{_c}" for _c in _comp_avail]].to_csv(
+            _dose_time_df.loc[~sc.is_small(_dose_time_df["n"]),
+                              ["rel_hour", "n"] + [f"nee_{_c}" for _c in _comp_avail]].to_csv(
                 OUT_DIR / "dose_contribution_by_hour.csv", index=False
             )
             print("  Saved dose_contribution_by_hour.csv")
@@ -1510,7 +1523,7 @@ if _comp_avail and len(ever_vaso_ids) > 0:
             # hour in that window, not necessarily concurrently.
             plog.checkpoint("Analysis 2D_pressor_summary: pressor count, dose, "
                             "enrichment, mortality, PSM and survival before vaso")
-            _MIN_CELL = 11  # suppress cells derived from fewer than this many patients/patient-hours
+            _MIN_CELL = sc.MIN_CELL  # suppress cells derived from fewer than this many patients/patient-hours
             _full_pre = _fv[_fv["rel_hour"] < 0]
             if len(_full_pre) > 0:
                 _drug_used_per_pt = _full_pre.groupby("stay_id")[_comp_avail].apply(lambda d: (d > 0).any())
@@ -1574,7 +1587,8 @@ if _comp_avail and len(ever_vaso_ids) > 0:
                         "q25": float(_vals.quantile(0.25)) if _ok_c else None,
                         "q75": float(_vals.quantile(0.75)) if _ok_c else None,
                     })
-                pd.DataFrame(_dose_rows).to_csv(OUT_DIR / "pressor_dose_distribution.csv", index=False)
+                sc.suppress(pd.DataFrame(_dose_rows), ["n_patient_hours"]).to_csv(
+                    OUT_DIR / "pressor_dose_distribution.csv", index=False)
                 print("  Saved pressor_count_summary.csv, pressor_count_distribution.csv, "
                       "pressor_combo_breakdown.csv, pressor_dose_distribution.csv")
 
@@ -1610,7 +1624,8 @@ if _comp_avail and len(ever_vaso_ids) > 0:
                             "n_deaths":   _nd if _ok else None,
                             "mortality_pct": round(_nd / _n * 100, 1) if (_ok and _n > 0) else None,
                         })
-                    pd.DataFrame(_mort_rows).to_csv(OUT_DIR / "pressor_mortality_comparison.csv", index=False)
+                    sc.suppress(pd.DataFrame(_mort_rows), ["n_patients", "n_deaths"], ["mortality_pct"]).to_csv(
+                        OUT_DIR / "pressor_mortality_comparison.csv", index=False)
                     print("  Saved pressor_mortality_comparison.csv")
 
                 # ── Pressor enrichment by hospital type ─────────────────────
@@ -1639,7 +1654,8 @@ if _comp_avail and len(ever_vaso_ids) > 0:
                             "n_other_pressor": _no if _ok else None,
                             "pct_other_pressor": round(_no / _n * 100, 1) if (_ok and _n > 0) else None,
                         })
-                    pd.DataFrame(_enrich_ht_rows).to_csv(
+                    sc.suppress(pd.DataFrame(_enrich_ht_rows), ["n_ever_vaso", "n_other_pressor"],
+                                ["pct_other_pressor"]).to_csv(
                         OUT_DIR / "pressor_enrichment_by_hospital_type.csv", index=False
                     )
                     print("  Saved pressor_enrichment_by_hospital_type.csv")
@@ -1672,7 +1688,8 @@ if _comp_avail and len(ever_vaso_ids) > 0:
                             "n_other_pressor": _no if _ok else None,
                             "pct_other_pressor": round(_no / _n * 100, 1) if (_ok and _n > 0) else None,
                         })
-                    pd.DataFrame(_enrich_icu_rows).to_csv(
+                    sc.suppress(pd.DataFrame(_enrich_icu_rows), ["n_ever_vaso", "n_other_pressor"],
+                                ["pct_other_pressor"]).to_csv(
                         OUT_DIR / "pressor_enrichment_by_icu_type.csv", index=False
                     )
                     print("  Saved pressor_enrichment_by_icu_type.csv")
@@ -1735,7 +1752,8 @@ if _comp_avail and len(ever_vaso_ids) > 0:
                                 })
 
                     if _enrich_mort_rows:
-                        pd.DataFrame(_enrich_mort_rows).to_csv(
+                        sc.suppress(pd.DataFrame(_enrich_mort_rows), ["n_ever_vaso", "n_deaths"],
+                                    ["mortality_pct"]).to_csv(
                             OUT_DIR / "pressor_enrichment_mortality.csv", index=False
                         )
                         print("  Saved pressor_enrichment_mortality.csv")
@@ -1860,7 +1878,7 @@ if _comp_avail and len(ever_vaso_ids) > 0:
                             _mc = _ctl.iloc[_m_ci]
 
                             # Outcomes in matched sample
-                            pd.DataFrame([
+                            sc.suppress(pd.DataFrame([
                                 {"group": "other_pressor_before_vaso",
                                  "n_matched": _n_pairs,
                                  "n_deaths": int(_mt["hospital_death"].sum()),
@@ -1871,7 +1889,7 @@ if _comp_avail and len(ever_vaso_ids) > 0:
                                  "n_deaths": int(_mc["hospital_death"].sum()),
                                  "mortality_pct": round(
                                      _mc["hospital_death"].mean() * 100, 1)},
-                            ]).to_csv(
+                            ]), ["n_deaths"], ["mortality_pct"]).to_csv(
                                 OUT_DIR / "pressor_strategy_psm_outcomes.csv", index=False
                             )
 
@@ -1983,7 +2001,9 @@ if _comp_avail and len(ever_vaso_ids) > 0:
                         except Exception as _e_ks:
                             print(f"    KM for {_sname} failed: {_e_ks}")
                     if _surv_rows:
-                        pd.DataFrame(_surv_rows).to_csv(
+                        _surv_df = pd.DataFrame(_surv_rows)
+                        _surv_df[~(sc.is_small(_surv_df["n_at_risk"])
+                                   | sc.is_small(_surv_df["n_events_cumulative"]))].to_csv(
                             OUT_DIR / "pressor_strategy_survival.csv", index=False
                         )
                         print("  Saved pressor_strategy_survival.csv")
@@ -2049,7 +2069,7 @@ if _comp_avail:
 
         # Federated-safe aggregate backing the plot above (per-bin n + mean
         # NEE-equivalent contribution per drug) for cross-site pooling.
-        _dose_nee_df[["x", "n"] + _comp_avail].to_csv(
+        _dose_nee_df.loc[~sc.is_small(_dose_nee_df["n"]), ["x", "n"] + _comp_avail].to_csv(
             OUT_DIR / "dose_contribution_by_nee_bin.csv", index=False
         )
         print("  Saved dose_contribution_by_nee_bin.csv")
@@ -2108,7 +2128,8 @@ if _comp_avail:
     _traj_out_cols = ["traj_hour", "n_total"] + [f"n_{_c}" for _c in _comp_avail]
     if _has_vaso_col:
         _traj_out_cols.append("n_vasopressin")
-    _traj_df.sort_values("traj_hour")[_traj_out_cols].to_csv(
+    _traj_df = _traj_df[~sc.is_small(_traj_df["n_total"])]
+    sc.suppress(_traj_df.sort_values("traj_hour")[_traj_out_cols], _traj_out_cols[2:]).to_csv(
         OUT_DIR / "pressor_counts_full_traj.csv", index=False
     )
     print("  Saved pressor_counts_full_traj.csv")
@@ -2710,7 +2731,7 @@ fig.suptitle(
     fontsize=12,
 )
 fig.tight_layout()
-savefig_robust(fig,PLOT_DIR / f"{SITE_LOWER}_analysis5_A.png", dpi=500, bbox_inches="tight")
+savefig_robust(fig,LOCAL_PLOT_DIR / f"{SITE_LOWER}_analysis5_A.png", dpi=500, bbox_inches="tight")
 plt.close(fig)
 print("  Saved analysis5_A")
 
@@ -2910,7 +2931,7 @@ if len(_tod_sofa) >= 10:
     )
     ax.legend(fontsize=10)
     fig.tight_layout()
-    savefig_robust(fig,PLOT_DIR / f"{SITE_LOWER}_analysis5_E_tod_vs_sofa.png",
+    savefig_robust(fig,LOCAL_PLOT_DIR / f"{SITE_LOWER}_analysis5_E_tod_vs_sofa.png",
                 dpi=500, bbox_inches="tight")
     plt.close(fig)
     print("  Saved analysis5_E")
@@ -3090,7 +3111,7 @@ AGG_DIR.mkdir(parents=True, exist_ok=True)
 _rows = []
 for _grp in NEE_BIN_LABELS:
     _sub = km0[km0["pre_vaso_nee_group"] == _grp]
-    if len(_sub) < 5:
+    if len(_sub) < sc.MIN_CELL or sc.is_small(_sub["event"].sum()):
         continue
     _n_total  = len(_sub)
     _n_events = int(_sub["event"].sum())
@@ -3101,6 +3122,8 @@ for _grp in NEE_BIN_LABELS:
     _cihi = _kmf.confidence_interval_["KM_estimate_upper_0.95"]
     _nar  = _kmf.event_table["at_risk"].reindex(_sf.index, method="ffill")
     for _t in _sf.index:
+        if sc.is_small(_nar[_t]):
+            continue
         _rows.append(dict(nee_bin=_grp, time_hour=_t,
                           cif=1-_sf[_t], ci_lo=1-_cihi[_t], ci_hi=1-_cilo[_t],
                           n_at_risk=int(_nar[_t]), n_total=_n_total, n_events=_n_events))
@@ -3114,7 +3137,7 @@ print("  1/15 km_cif_by_nee_bin.csv")
 _rows = []
 for _grp in NEE_BIN_LABELS:
     _sub = pat[pat["nee_t0_group"] == _grp].dropna(subset=["traj_hours", "death_in_window"])
-    if len(_sub) < 5:
+    if len(_sub) < sc.MIN_CELL:
         continue
     _n_total = len(_sub)
     _kmf = KaplanMeierFitter()
@@ -3124,6 +3147,8 @@ for _grp in NEE_BIN_LABELS:
     _cihi = _kmf.confidence_interval_["KM_estimate_upper_0.95"]
     _nar  = _kmf.event_table["at_risk"].reindex(_sf.index, method="ffill")
     for _t in _sf.index:
+        if sc.is_small(_nar[_t]):
+            continue
         _rows.append(dict(nee_bin=_grp, time_hour=_t,
                           km_survival=_sf[_t], ci_lo=_cilo[_t], ci_hi=_cihi[_t],
                           n_at_risk=int(_nar[_t]), n_total=_n_total))
@@ -3142,7 +3167,7 @@ for _cat in _HOSP_CAT_ORDER:
     _sub = pat[pat["hospital_vaso_category"] == _cat].dropna(
         subset=["traj_hours", "death_in_window"]
     )
-    if len(_sub) < 5:
+    if len(_sub) < sc.MIN_CELL:
         continue
     _n_total = len(_sub)
     _kmf = KaplanMeierFitter()
@@ -3152,6 +3177,8 @@ for _cat in _HOSP_CAT_ORDER:
     _cihi = _kmf.confidence_interval_["KM_estimate_upper_0.95"]
     _nar  = _kmf.event_table["at_risk"].reindex(_sf.index, method="ffill")
     for _t in _sf.index:
+        if sc.is_small(_nar[_t]):
+            continue
         _rows.append(dict(group=_cat, time_hour=_t,
                           km_survival=_sf[_t], ci_lo=_cilo[_t], ci_hi=_cihi[_t],
                           n_at_risk=int(_nar[_t]), n_total=_n_total))
@@ -3178,7 +3205,7 @@ for _col, _label in BOX3_FEATURES:
         for _status, _smask in [("never_vaso", _sub["ever_vaso"] == 0),
                                  ("ever_vaso",  _sub["ever_vaso"] == 1)]:
             _d = _sub[_smask][_col].dropna()
-            if len(_d) < 5:
+            if len(_d) < sc.MIN_CELL:
                 continue
             _rows.append(dict(feature=_col, nee_bin=_grp, vaso_status=_status,
                               n=len(_d),
@@ -3193,29 +3220,35 @@ _rows = []
 for _col, _label in TOD_FEATURES:
     for _h in range(24):
         _d = tod_init[tod_init["vaso_clock_hour"] == _h][_col].dropna()
-        if len(_d) < 3:
+        if len(_d) < sc.MIN_CELL:
             continue
         _rows.append(dict(feature=_col, clock_hour=_h, n=len(_d),
                           q1=_d.quantile(0.25), median=_d.median(),
                           q3=_d.quantile(0.75), mean=_d.mean()))
-pd.DataFrame(_rows).to_csv(AGG_DIR / "tod_init_features_binned.csv", index=False)
+pd.DataFrame(_rows, columns=["feature", "clock_hour", "n", "q1", "median", "q3", "mean"]).to_csv(
+    AGG_DIR / "tod_init_features_binned.csv", index=False)
 print("  7/15 tod_init_features_binned.csv")
 
 # ── 8. tod_init_features_lowess.csv ──────────────────────────────────────────
+# Evaluated on a fixed 0-23 h grid (not one row per initiator). Each smoothed value uses the
+# nearest frac x N initiators, so N >= MIN_CELL / frac keeps >= MIN_CELL behind every point.
+_LOWESS_FRAC = 0.4
+_LOWESS_GRID = np.arange(24, dtype=float)
 _rows = []
 for _col, _label in TOD_FEATURES:
     _sub = tod_init[["vaso_clock_hour", _col]].dropna()
-    if len(_sub) < 20:
+    if len(_sub) < max(20, sc.MIN_CELL / _LOWESS_FRAC):
         continue
     _x = _sub["vaso_clock_hour"].values.astype(float)
     _y = _sub[_col].values.astype(float)
     try:
-        _smooth = sm_lowess(_y, _x, frac=0.4, return_sorted=True)
-        for _xi, _yi in _smooth:
+        _smooth = sm_lowess(_y, _x, frac=_LOWESS_FRAC, xvals=_LOWESS_GRID)
+        for _xi, _yi in zip(_LOWESS_GRID, _smooth):
             _rows.append(dict(feature=_col, clock_hour=_xi, lowess_y=_yi))
     except Exception:
         pass
-pd.DataFrame(_rows).to_csv(AGG_DIR / "tod_init_features_lowess.csv", index=False)
+pd.DataFrame(_rows, columns=["feature", "clock_hour", "lowess_y"]).to_csv(
+    AGG_DIR / "tod_init_features_lowess.csv", index=False)
 print("  8/15 tod_init_features_lowess.csv")
 
 # ── 9. time_to_vaso_hist.csv ─────────────────────────────────────────────────
@@ -3226,7 +3259,7 @@ _n_total_cohort = len(_pat_ne_first)
 _n_never_vaso   = int((_pat_ne_first["ever_vaso"] == 0).sum())
 _hist_bins = np.arange(0, 122, 1)  # 1-hour bins
 _counts, _edges = np.histogram(_vt, bins=_hist_bins)
-pd.DataFrame(dict(
+sc.suppress(pd.DataFrame(dict(
     bin_left_hour=_edges[:-1],
     bin_right_hour=_edges[1:],
     count=_counts,
@@ -3234,7 +3267,7 @@ pd.DataFrame(dict(
     p75_hours=_vt.quantile(0.75),
     n_total_cohort=_n_total_cohort,
     n_never_vaso=_n_never_vaso,
-)).to_csv(AGG_DIR / "time_to_vaso_hist.csv", index=False)
+)), ["count", "n_total_cohort", "n_never_vaso"]).to_csv(AGG_DIR / "time_to_vaso_hist.csv", index=False)
 print("  9/15 time_to_vaso_hist.csv")
 
 # ── 10. wait_time_histograms.csv ─────────────────────────────────────────────
@@ -3263,7 +3296,7 @@ for _col in _wait_metric_cols:
     for _edge, _cnt in zip(_edges[:-1], _counts):
         _rows.append(dict(metric=_col, hours=float(_edge), count=int(_cnt),
                           median=_med, mean=_d.mean()))
-pd.DataFrame(_rows).to_csv(AGG_DIR / "wait_time_histograms.csv", index=False)
+sc.suppress(pd.DataFrame(_rows), ["count"]).to_csv(AGG_DIR / "wait_time_histograms.csv", index=False)
 print("  10/15 wait_time_histograms.csv")
 
 # ── 11. init_features_by_quartile.csv ────────────────────────────────────────
@@ -3373,7 +3406,10 @@ if _avail_drugs_13:
                 _row13[f"n_combined_{_name2_13}"]   = _nb13
                 _row13[f"pct_combined_{_name2_13}"] = round(_nb13/_N13*100, 1) if _N13 else None
         _rows13.append(_row13)
-    pd.DataFrame(_rows13).to_csv(AGG_DIR / "vasopressor_combinations.csv", index=False)
+    _df13 = pd.DataFrame(_rows13)
+    for _nc in [c for c in _df13 if c.startswith("n_") and c != "n_total_patients"]:
+        _df13 = sc.suppress(_df13, [_nc], ["pct_" + _nc[2:]])
+    _df13.to_csv(AGG_DIR / "vasopressor_combinations.csv", index=False)
     print("  13/15 vasopressor_combinations.csv")
 
     # ── 13b. vaso_timing_summary.csv ─────────────────────────────────────────
@@ -3391,12 +3427,12 @@ if _avail_drugs_13:
     #   direction == "before" → NE first, then vasopressin (the usual order)
     #   direction == "after"  → VASOPRESSIN GIVEN BEFORE NE; n is the count of
     #                           such patients and median_h/IQR the lead time
-    _TIMING_SUPPRESS_K = 11
+    _TIMING_SUPPRESS_K = sc.MIN_CELL
 
     def _timing_row(drug, direction, series, basis):
         _n = len(series)
         if _n < _TIMING_SUPPRESS_K:
-            return {"drug": drug, "direction": direction, "n": _n,
+            return {"drug": drug, "direction": direction, "n": None if sc.is_small(_n) else _n,
                     "suppressed": True, "median_h": None,
                     "q25_h": None, "q75_h": None, "basis": basis}
         return {"drug": drug, "direction": direction, "n": _n,
