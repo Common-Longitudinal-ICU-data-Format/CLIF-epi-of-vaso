@@ -3,7 +3,8 @@
 """
 CLIF 2.1.0 cohort identification and hourly feature extraction.
 
-Three cohorts are identified, all anchored at t=0 = first NE administration:
+Three cohorts are identified, all anchored at t=0 = first NE administration,
+all restricted to adults (age_at_admission >= MIN_AGE = 18; missing age excluded):
 
   Sepsis-3 (CMS): CMS qualifying IV abx + blood culture within 24 h of each other
                   + lactate > 2 mmol/L, all within ±24 h of NE start.
@@ -84,6 +85,7 @@ OUTPUT_ROOT = None   # REQUIRED
 SITE_NAME   = "UCMC"
 TIMEZONE = "UTC"
 TRAJECTORY_HOURS = 120
+MIN_AGE = 18           # adults only: age_at_admission >= MIN_AGE; missing age is excluded
 NE_WINDOW_HOURS = 24   # NE start must fall within ±this many hours of the infection anchor
 MIN_NE_RECORDS = 2     # ≥2 NE administrations
 SOFA_THRESHOLD = 2.0   # kept for config compatibility; not used as inclusion criterion
@@ -1247,14 +1249,23 @@ def build_cohort(clif_dir: Path, co: ClifOrchestrator) -> tuple:
     filter_rhee_clifpy = []
 
     plog.checkpoint("Step 0: total hospitalizations in CLIF site")
-    hosp_all = pd.read_parquet(clif_dir / "clif_hospitalization.parquet")[["hospitalization_id"]]
+    hosp_all = pd.read_parquet(clif_dir / "clif_hospitalization.parquet")[
+        ["hospitalization_id", "age_at_admission"]
+    ]
     n_total = len(hosp_all)
+    is_adult = hosp_all["age_at_admission"] >= MIN_AGE   # NaN age -> False (excluded)
+    n_adult = int(is_adult.sum())
+    adult_ids = set(hosp_all.loc[is_adult, "hospitalization_id"])
     for fl in [filter_s3, filter_rhee, filter_rhee_clifpy]:
         fl.append({"step": "Total hospitalizations in CLIF site", "n_hospitalizations": n_total})
-    print(f"  {n_total:,} total hospitalizations")
+        fl.append({"step": f"Age < {MIN_AGE} or missing at admission (excluded)",
+                   "n_hospitalizations": n_total - n_adult})
+        fl.append({"step": f"Adults (age >= {MIN_AGE} at admission)", "n_hospitalizations": n_adult})
+    print(f"  {n_total:,} total hospitalizations; {n_adult:,} adults (age >= {MIN_AGE})")
 
     plog.checkpoint(f"Step 1: all NE starts (>={MIN_NE_RECORDS} records, t=0 anchor)")
     ne_df = get_all_ne_starts(clif_dir)
+    ne_df = ne_df[ne_df["hospitalization_id"].isin(adult_ids)]
     for fl in [filter_s3, filter_rhee, filter_rhee_clifpy]:
         fl.append({"step": f"NE started (>={MIN_NE_RECORDS} records)", "n_hospitalizations": len(ne_df)})
     print(f"  {len(ne_df):,} patients with NE")
