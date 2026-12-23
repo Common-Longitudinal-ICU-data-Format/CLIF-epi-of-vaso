@@ -2574,17 +2574,16 @@ def main():
     )
     # CLIF tables this script reads directly (clifpy reads more of its own). Checking them
     # here turns "KeyError 40 minutes into the extract" into a one-line answer at second zero.
-    # REQUIRED = read without an exists() guard, so the extract cannot proceed without it.
+    # REQUIRED = read without an exists() guard, here or by clifpy (compute_ase reads
+    # hospital_diagnosis, SOFA reads patient_assessments), so the extract cannot proceed without it.
     # OPTIONAL = already guarded in the reader, which degrades to blank columns per site.
     _REQUIRED_TABLES = (
         "hospitalization", "adt", "patient", "vitals", "labs",
         "medication_admin_continuous", "medication_admin_intermittent",
-        "microbiology_culture", "crrt_therapy",
+        "microbiology_culture", "crrt_therapy", "respiratory_support",
+        "patient_assessments", "hospital_diagnosis",
     )
     _OPTIONAL_TABLES = (
-        "patient_assessments",   # GCS
-        "respiratory_support",   # device_category / FiO2
-        "hospital_diagnosis",    # CCI + comorbidities
         "patient_procedures",    # CVC placement
     )
     _missing = plog.require_inputs(**{
