@@ -34,7 +34,6 @@ Usage:
 import json
 import re
 import sys
-import shutil
 from pathlib import Path
 
 import numpy as np
@@ -143,8 +142,9 @@ BL_CATEGORICAL = ["gender", "race", "location_category", "location_type", "hospi
 # fluids, which isn't part of the cross-site box/whisker-by-group plots).
 GROUP_BREAKDOWN_FEATURES = ["time_hour", "norepinephrine", "nee", "mbp", "mbp_min", "sofa", "lactate", "creatinine", "bun"]
 
-# Include patients already receiving vasopressin at or before t=0 in the AT-INITIATION
-# statistics only (feature_at_initiation*.csv and initiation_profile_by_icu.csv).
+# Include patients on vasopressin in hour 0 (t=0 to +60 min: started before NE or within its
+# first hour) in the AT-INITIATION statistics only (feature_at_initiation*.csv,
+# initiation_profile_by_icu.csv, and the nee / time_hour rows of secular_trend_by_year.csv).
 #
 # These patients are started on both drugs essentially together: median vaso_to_ne_hours is
 # -0.12 to -0.25 h across the CLIF sites and 84-92% are within one hour of NE start, so
@@ -154,8 +154,9 @@ GROUP_BREAKDOWN_FEATURES = ["time_hour", "norepinephrine", "nee", "mbp", "mbp_mi
 # the ED looks like one of the fastest locations to add vasopressin; included, it is one of
 # the slowest, and the exclusion is the entire reason the two readings disagree.
 #
-# They remain excluded everywhere else (cohort counts, Table 1/2/3, the split, 04 and 05),
-# because for a discrete-time hazard model a patient already on vasopressin has no at-risk
+# They are excluded everywhere else -- the flow table's "On vasopressin in hour 0 (excluded)"
+# step, split_counts.csv, baseline_table1.csv, cohort_tables.json (Table 1/2/3), 04 and 05 --
+# because for a discrete-time hazard model a patient on vasopressin in hour 0 has no at-risk
 # hours to contribute. Only the descriptive at-initiation timing changes here.
 #
 # MAX_VASO_LEAD_HOURS caps how far ahead of NE vasopressin may start and still count as
@@ -360,33 +361,37 @@ def load_and_split(coh_all, feat_all):
 
 
 # ============================================================
-# OUTPUT 1: cohort_filter_counts.csv (copy as-is)
+# OUTPUT 1: cohort_filter_counts.csv (extract cascade + 02 steps)
 # ============================================================
 
-def write_filter_counts(year_retained: int | None = None,
+def write_filter_counts(n_vaso_hour0: int, n_final: int,
+                        year_retained: int | None = None,
                         year_excluded: int = 0,
                         year_label: str = ""):
-    """Copy the extract's filter cascade, appending the main-analysis year restriction.
+    """Copy the extract's filter cascade, appending 02's own cohort steps.
 
     The extract keeps every year, so the window is a cohort step like any other and belongs in
     the cascade — otherwise 09's patient flow diagram would show a final N that does not match
     what the tables report. It is written as a retained-count "Restricted to ..." stage (see
     year_window.filter_count_row), which is the form 09's flow_stages already understands.
+    The hour-0 vasopressin exclusion (prepare_frames) follows as an "(excluded)" row plus the
+    final "Analysis cohort" stage, whose N is split_counts.csv's total and Table 1's N.
     """
     src = INPUT_DIR / f"cohort_filter_counts_{COHORT_NAME}.csv"
     dst = OUTPUT_DIR / f"cohort_filter_counts_{COHORT_NAME}.csv"
 
-    if year_retained is None or year_excluded == 0:
-        shutil.copy2(src, dst)
-        print(f"  Copied  {dst.name}")
-        return
-
     fc = pd.read_csv(src)
-    row = _yw.filter_count_row(year_retained, year_excluded, year_label)
-    # Appended last: the window is applied after the extract's final cohort step.
-    fc = pd.concat([fc, pd.DataFrame([row])], ignore_index=True)
+    rows = []
+    if year_retained is not None and year_excluded:
+        # Appended after the extract's final cohort step, which is when the window is applied.
+        rows.append(_yw.filter_count_row(year_retained, year_excluded, year_label))
+    rows += [
+        {"step": "On vasopressin in hour 0 (excluded)", "n_hospitalizations": int(n_vaso_hour0)},
+        {"step": "Analysis cohort", "n_hospitalizations": int(n_final)},
+    ]
+    fc = pd.concat([fc, pd.DataFrame(rows)], ignore_index=True)
     fc.to_csv(dst, index=False)
-    print(f"  Wrote   {dst.name}  (+ year-window stage: {row['step']})")
+    print(f"  Wrote   {dst.name}  (+ {', '.join(r['step'] for r in rows)})")
 
 
 # ============================================================
@@ -1206,8 +1211,9 @@ def write_cohort_tables(coh_raw, feat_raw):
     """Table 1 (baseline at t=0), Table 2 (never vs ever vasopressin; p-values and
     Mann-Whitney U for van Elteren pooling) and Table 3 (at vasopressin initiation).
 
-    Uses the raw cohort + features (before 02's vaso-at-t0 exclusion and LOCF) so the
-    numbers are identical to the previous 03_cohort_comparison_summary.py output.
+    main() passes the analysis cohort (after the hour-0 vasopressin exclusion, so Table 1's N
+    is split_counts.csv's total and the flow table's final N) with features before LOCF, as
+    the former 03_cohort_comparison_summary.py read them.
     Cells with fewer than SUPPRESS_K patients are omitted."""
     baseline  = build_baseline_with_vaso(coh_raw, feat_raw)
     vaso_init = build_vaso_init_df(coh_raw, feat_raw)
@@ -1248,6 +1254,8 @@ Generated by: code/02_site_summary.py
 
 ### cohort_filter_counts.csv
 Cohort inclusion flowchart. Columns: step, n_hospitalizations.
+The last rows are 02's own steps: the year window (if it excluded anyone), "On vasopressin in
+hour 0 (excluded)", and "Analysis cohort", whose N equals split_counts.csv's total.
 
 ### split_counts.csv
 Patients per split by ever-vasopressin group.
@@ -1368,15 +1376,15 @@ def main():
         coh_all_years, feat_all_years, YEAR_MIN, YEAR_MAX, site=SITE_NAME
     )
 
-    plog.checkpoint("Filter counts")
-    write_filter_counts(len(coh_win), n_year_excl, YEAR_LABEL)
-
     plog.checkpoint("Loading + splitting (70/15/15 patient-level split)")
     coh, feat, coh_raw, feat_raw, feat_at_init = load_and_split(coh_win, feat_win)
     tr, va, te = [(coh["split"] == s).sum() for s in ("train", "val", "test")]
     print(f"  {len(coh):,} patients  train={tr}  val={va}  test={te}")
     print(f"  Ever-vaso: {coh['ever_vaso'].sum():,}  "
           f"Never-vaso: {(coh['ever_vaso']==0).sum():,}")
+
+    plog.checkpoint("Filter counts")
+    write_filter_counts(len(coh_raw) - len(coh), len(coh), len(coh_win), n_year_excl, YEAR_LABEL)
 
     plog.checkpoint("Split counts")
     write_split_counts(coh)
@@ -1416,7 +1424,8 @@ def main():
     write_initiation_profile_by_icu(_coh_init, feat_ne_first)
 
     plog.checkpoint("Cohort tables (Table 1 / 2 / 3 aggregates)")
-    write_cohort_tables(coh_raw, feat_raw)
+    _ids = set(coh["stay_id"])
+    write_cohort_tables(coh_raw[coh_raw["stay_id"].isin(_ids)], feat_raw[feat_raw["stay_id"].isin(_ids)])
 
     # SUPPLEMENT: deliberately uses the unwindowed frames, so the secular trend covers
     # every year the extract captured even though the main analysis above does not.
