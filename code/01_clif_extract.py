@@ -47,6 +47,7 @@ elif sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
 import pandas as pd
 import numpy as np
 from pathlib import Path
+from types import SimpleNamespace
 
 if str(Path(__file__).parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).parent))
@@ -57,6 +58,7 @@ try:
     from clifpy.utils.sofa import REQUIRED_SOFA_CATEGORIES_BY_TABLE, DEVICE_RANK_DICT
     from clifpy.utils.comorbidity import calculate_cci
     from clifpy.utils.ase import compute_ase
+    from clifpy.utils.outlier_handler import apply_outlier_handling
 except ModuleNotFoundError:
     print("Install clifpy: pip install clifpy>=0.5.0")
     sys.exit(1)
@@ -1721,6 +1723,18 @@ def add_steroids(grid: pd.DataFrame, clif_dir: Path) -> pd.DataFrame:
     return grid
 
 
+def _null_outliers(df: pd.DataFrame, table_name: str, grid: pd.DataFrame) -> pd.DataFrame:
+    """Set values outside clifpy's CLIF outlier ranges (per lab/vital category) to NaN.
+
+    One impossible value (e.g. creatinine 900) inflates a site's SD, and 05 scales covariates
+    by site SD. Restricted to cohort stays first so the per-category counts clifpy prints
+    describe this cohort, and the polars round trip stays small at large sites.
+    """
+    tbl = SimpleNamespace(df=df[df["stay_id"].isin(grid["stay_id"])], table_name=table_name)
+    apply_outlier_handling(tbl)
+    return tbl.df
+
+
 def add_vitals(grid: pd.DataFrame, clif_dir: Path) -> pd.DataFrame:
     vitals = pd.read_parquet(clif_dir / "clif_vitals.parquet")
     target = vitals[vitals["vital_category"].isin(
@@ -1730,6 +1744,7 @@ def add_vitals(grid: pd.DataFrame, clif_dir: Path) -> pd.DataFrame:
     ].copy()
     target = target.rename(columns={"hospitalization_id": "stay_id"})
     target["recorded_dttm"] = to_naive_utc(target["recorded_dttm"])
+    target = _null_outliers(target, "vitals", grid)
     target = target.dropna(subset=["recorded_dttm"])
 
     traj_start = (grid[grid["time_hour"] == 0][["stay_id", "start_time"]]
@@ -2096,6 +2111,7 @@ def add_labs(grid: pd.DataFrame, clif_dir: Path) -> pd.DataFrame:
     )][["hospitalization_id", "lab_result_dttm", "lab_category", "lab_value_numeric"]].copy()
     target = target.rename(columns={"hospitalization_id": "stay_id"})
     target["lab_result_dttm"] = to_naive_utc(target["lab_result_dttm"])
+    target = _null_outliers(target, "labs", grid)
 
     g = grid[["stay_id", "time_hour", "end_time"]]
     lab_g = target.merge(g, on="stay_id")
