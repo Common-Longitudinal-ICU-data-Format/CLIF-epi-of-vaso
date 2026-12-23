@@ -1076,10 +1076,13 @@ def predict_p(
     time_b = _rcs_basis(arrs["time"], np.array(model["time_knots"])) if _has_time else None
 
     lp = np.full(n, coef["intercept"]["beta"])
+    # A term the GLMM dropped as constant is absent from coef and adds nothing.
     for c in _CONT_COLS:
-        centered = (arrs[c] - means[c]) / sds[c]
-        lp += coef[f"{c}_c"]["beta"] * centered
-    lp += coef["rrt"]["beta"] * arrs["rrt"]
+        if f"{c}_c" in coef:
+            centered = (arrs[c] - means[c]) / sds[c]
+            lp += coef[f"{c}_c"]["beta"] * centered
+    if "rrt" in coef:
+        lp += coef["rrt"]["beta"] * arrs["rrt"]
     # Binary comorbidity terms (reference = 0; caller may pass specific values)
     _bv = bin_vals or {}
     for c in model.get("present_bin_cols", []):
@@ -1134,8 +1137,10 @@ def predict_p_structural(
 
     lp = np.full(n, coef["intercept"]["beta"])
     for c in _CONT_COLS:
-        lp += coef[f"{c}_c"]["beta"] * (arrs[c] - means[c]) / sds[c]
-    lp += coef["rrt"]["beta"] * arrs["rrt"]
+        if f"{c}_c" in coef:   # absent when the GLMM dropped it as constant
+            lp += coef[f"{c}_c"]["beta"] * (arrs[c] - means[c]) / sds[c]
+    if "rrt" in coef:
+        lp += coef["rrt"]["beta"] * arrs["rrt"]
     for d in model.get("device_categories", []):
         col = f"device_{d}"
         if col in coef:
