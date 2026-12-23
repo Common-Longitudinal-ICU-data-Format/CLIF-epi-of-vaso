@@ -142,6 +142,15 @@ def to_naive_utc(s: pd.Series) -> pd.Series:
     return pd.to_datetime(s, utc=True).dt.tz_localize(None)
 
 
+def lower_categories(df: pd.DataFrame) -> pd.DataFrame:
+    """Lowercase and strip every *_category column in place, so the lowercase literals in
+    this script match whatever capitalisation a site uses. Maps the distinct values rather
+    than every row, which keeps memory flat on large tables."""
+    for c in [c for c in df.columns if c.endswith("_category")]:
+        df[c] = df[c].map({v: str(v).strip().lower() for v in df[c].dropna().unique()})
+    return df
+
+
 # ---------------------------------------------------------------------------
 # Phase A-1: NE starts — t=0 anchor
 # ---------------------------------------------------------------------------
@@ -152,7 +161,7 @@ def get_all_ne_starts(clif_dir: Path) -> pd.DataFrame:
     a ±24 h window around this anchor.
     Returns: hospitalization_id, first_norepi_time
     """
-    meds = pd.read_parquet(clif_dir / "clif_medication_admin_continuous.parquet")
+    meds = lower_categories(pd.read_parquet(clif_dir / "clif_medication_admin_continuous.parquet"))
     ne = meds[meds["med_category"] == "norepinephrine"][
         ["hospitalization_id", "admin_dttm"]
     ].copy()
@@ -180,7 +189,7 @@ def get_abx_records(clif_dir: Path) -> pd.DataFrame:
 
 def get_blood_cultures(clif_dir: Path) -> pd.DataFrame:
     """Blood buffy-coat culture records with UTC timestamp and calendar date."""
-    cultures = pd.read_parquet(clif_dir / "clif_microbiology_culture.parquet")
+    cultures = lower_categories(pd.read_parquet(clif_dir / "clif_microbiology_culture.parquet"))
     blood_cx = cultures[
         (cultures["fluid_category"] == "blood_buffy") &
         cultures["collect_dttm"].notna() &
@@ -321,7 +330,7 @@ def identify_sepsis3_cohort(
         return infection, _build_steps(0)
 
     # Lactate check: within ±window_hours of presumed_infection_dttm (not NE start)
-    labs = pd.read_parquet(clif_dir / "clif_labs.parquet")
+    labs = lower_categories(pd.read_parquet(clif_dir / "clif_labs.parquet"))
     lac_df = labs[labs["lab_category"] == "lactate"][
         ["hospitalization_id", "lab_result_dttm", "lab_value_numeric"]
     ].copy()
@@ -646,7 +655,7 @@ def identify_rhee_clifpy_cohort(
 # Phase A-4: ICU admission/discharge times from ADT
 # ---------------------------------------------------------------------------
 def get_icu_times(clif_dir: Path) -> pd.DataFrame:
-    adt = pd.read_parquet(clif_dir / "clif_adt.parquet")
+    adt = lower_categories(pd.read_parquet(clif_dir / "clif_adt.parquet"))
     icu_rows = adt[adt["location_category"] == "icu"].sort_values("in_dttm")
     agg = (icu_rows.groupby("hospitalization_id")
            .agg(icu_intime=("in_dttm", "first"), icu_outtime=("out_dttm", "last"))
@@ -663,7 +672,7 @@ def get_icu_times(clif_dir: Path) -> pd.DataFrame:
 
 
 def get_any_location_times(clif_dir: Path) -> pd.DataFrame:
-    adt = pd.read_parquet(clif_dir / "clif_adt.parquet")
+    adt = lower_categories(pd.read_parquet(clif_dir / "clif_adt.parquet"))
     first = (adt.sort_values("in_dttm")
              .groupby("hospitalization_id")
              .first()
@@ -690,7 +699,7 @@ def get_location_at_t0(clif_dir: Path, cohort: pd.DataFrame) -> pd.DataFrame:
     patient. hospital_id/hospital_type identify the individual community or
     academic hospital within this CLIF site's data pool (a site may bundle
     multiple hospitals)."""
-    adt = pd.read_parquet(clif_dir / "clif_adt.parquet")
+    adt = lower_categories(pd.read_parquet(clif_dir / "clif_adt.parquet"))
     adt["in_dttm"]  = to_naive_utc(adt["in_dttm"])
     adt["out_dttm"] = to_naive_utc(adt["out_dttm"].fillna(pd.Timestamp("2100-01-01")))
 
@@ -727,7 +736,7 @@ def get_location_at_end(clif_dir: Path, cohort: pd.DataFrame) -> pd.DataFrame:
     Returns stay_id + location_category_end + location_type_end (and
     hospital_id_end / hospital_type_end when present in the ADT).
     """
-    adt = pd.read_parquet(clif_dir / "clif_adt.parquet")
+    adt = lower_categories(pd.read_parquet(clif_dir / "clif_adt.parquet"))
     adt["in_dttm"]  = to_naive_utc(adt["in_dttm"])
     adt["out_dttm"] = to_naive_utc(adt["out_dttm"].fillna(pd.Timestamp("2100-01-01")))
 
@@ -782,8 +791,15 @@ def get_mortality(clif_dir: Path) -> pd.DataFrame:
               "discharge_dttm", "admission_dttm", "age_at_admission"]]
 
 
+# race is reported as charted, so the lowercased value is mapped back to its mCIDE spelling.
+_RACE_MCIDE = {r.lower(): r for r in [
+    "White", "Black or African American", "Asian", "American Indian or Alaska Native",
+    "Native Hawaiian or Other Pacific Islander", "Other", "Unknown",
+]}
+
+
 def get_demographics(clif_dir: Path, stay_ids: set) -> pd.DataFrame:
-    patient = pd.read_parquet(clif_dir / "clif_patient.parquet")[
+    patient = lower_categories(pd.read_parquet(clif_dir / "clif_patient.parquet"))[
         ["patient_id", "sex_category", "race_category", "ethnicity_category"]
     ]
     hosp = pd.read_parquet(clif_dir / "clif_hospitalization.parquet")[
@@ -791,11 +807,11 @@ def get_demographics(clif_dir: Path, stay_ids: set) -> pd.DataFrame:
     ]
     demo = hosp[hosp["hospitalization_id"].isin(stay_ids)].merge(patient, on="patient_id", how="left")
     demo = demo.rename(columns={"hospitalization_id": "stay_id"})
-    demo["gender"] = demo["sex_category"].map({"Male": "M", "Female": "F"})
+    demo["gender"] = demo["sex_category"].map({"male": "M", "female": "F"})
     demo["race"] = demo.apply(
         lambda r: "Hispanic"
         if str(r["ethnicity_category"]).strip().lower() == "hispanic"
-        else r["race_category"],
+        else _RACE_MCIDE.get(r["race_category"], r["race_category"]),
         axis=1,
     )
     return demo[["stay_id", "gender", "race"]]
@@ -827,7 +843,7 @@ def get_vaso_pretraj(clif_dir: Path, cohort: pd.DataFrame) -> pd.DataFrame:
                             Positive = vasopressin started BEFORE NE;
                             negative = vasopressin started after NE.
     """
-    meds = pd.read_parquet(clif_dir / "clif_medication_admin_continuous.parquet")
+    meds = lower_categories(pd.read_parquet(clif_dir / "clif_medication_admin_continuous.parquet"))
     vaso = meds[meds["med_category"] == "vasopressin"][
         ["hospitalization_id", "admin_dttm"]
     ].copy()
@@ -874,7 +890,7 @@ def get_vaso_pretraj(clif_dir: Path, cohort: pd.DataFrame) -> pd.DataFrame:
 
 def get_weight_at_onset(clif_dir: Path, cohort: pd.DataFrame) -> pd.DataFrame:
     """First recorded weight_kg per patient in the hospitalization."""
-    vitals = pd.read_parquet(clif_dir / "clif_vitals.parquet")
+    vitals = lower_categories(pd.read_parquet(clif_dir / "clif_vitals.parquet"))
     w = vitals[vitals["vital_category"] == "weight_kg"][
         ["hospitalization_id", "recorded_dttm", "vital_value"]
     ].rename(columns={"hospitalization_id": "stay_id", "vital_value": "weight"})
@@ -1336,7 +1352,7 @@ def build_cohort(clif_dir: Path, co: ClifOrchestrator) -> tuple:
     cohort_s3["initial_lactate_dttm"] = cohort_s3["stay_id"].map(_lac_t_s3)
 
     # Shared lactate computation for Rhee and Rhee-clifpy
-    labs = pd.read_parquet(clif_dir / "clif_labs.parquet")
+    labs = lower_categories(pd.read_parquet(clif_dir / "clif_labs.parquet"))
     lac_df = labs[labs["lab_category"] == "lactate"][
         ["hospitalization_id", "lab_result_dttm", "lab_value_numeric"]
     ].copy()
@@ -1624,7 +1640,7 @@ def add_mbp(grid: pd.DataFrame, clif_dir: Path) -> pd.DataFrame:
     the two statistics describe different record sets, so the filter applies to both; the
     number of records dropped is printed so each site can check it against its own charting.
     """
-    vitals = pd.read_parquet(clif_dir / "clif_vitals.parquet")
+    vitals = lower_categories(pd.read_parquet(clif_dir / "clif_vitals.parquet"))
     mbp = vitals[vitals["vital_category"] == "map"][
         ["hospitalization_id", "recorded_dttm", "vital_value"]
     ].copy()
@@ -1691,7 +1707,7 @@ def add_rrt(grid: pd.DataFrame, clif_dir: Path) -> pd.DataFrame:
 
 
 def add_steroids(grid: pd.DataFrame, clif_dir: Path) -> pd.DataFrame:
-    meds_i = pd.read_parquet(clif_dir / "clif_medication_admin_intermittent.parquet")
+    meds_i = lower_categories(pd.read_parquet(clif_dir / "clif_medication_admin_intermittent.parquet"))
     steroids = meds_i[meds_i["med_category"].isin(STEROID_CATEGORIES)][
         ["hospitalization_id", "admin_dttm"]
     ].copy()
@@ -1722,7 +1738,7 @@ def add_steroids(grid: pd.DataFrame, clif_dir: Path) -> pd.DataFrame:
 
 
 def add_vitals(grid: pd.DataFrame, clif_dir: Path) -> pd.DataFrame:
-    vitals = pd.read_parquet(clif_dir / "clif_vitals.parquet")
+    vitals = lower_categories(pd.read_parquet(clif_dir / "clif_vitals.parquet"))
     target = vitals[vitals["vital_category"].isin(
         ["heart_rate", "spo2", "temp_c", "respiratory_rate"]
     )][
@@ -1938,12 +1954,12 @@ def repair_vasoactive_dose_units(med_df: pd.DataFrame, verbose: bool = True) -> 
 
 def _load_and_convert_meds(co: ClifOrchestrator, stay_ids: list) -> pd.DataFrame:
     co.load_table("medication_admin_continuous", filters={"hospitalization_id": stay_ids})
-    co.load_table("vitals", filters={
-        "hospitalization_id": stay_ids,
-        "vital_category": ["weight_kg"],
-    })
+    lower_categories(co.medication_admin_continuous.df)  # clifpy matches preferred units by med_category
+    # No vital_category filter: clifpy's filter is case-sensitive, so weight is selected below.
+    co.load_table("vitals", filters={"hospitalization_id": stay_ids})
 
     if co.vitals is not None and co.vitals.df is not None:
+        lower_categories(co.vitals.df)
         w_df = (
             co.vitals.df[co.vitals.df["vital_category"] == "weight_kg"]
             [["hospitalization_id", "recorded_dttm", "vital_value"]]
@@ -2089,7 +2105,7 @@ def add_nee_components(grid: pd.DataFrame, meds: pd.DataFrame) -> pd.DataFrame:
 
 
 def add_labs(grid: pd.DataFrame, clif_dir: Path) -> pd.DataFrame:
-    labs = pd.read_parquet(clif_dir / "clif_labs.parquet")
+    labs = lower_categories(pd.read_parquet(clif_dir / "clif_labs.parquet"))
     target = labs[labs["lab_category"].isin(
         ["bun", "creatinine", "lactate", "wbc", "platelet_count",
          "hemoglobin", "bilirubin_total", "po2_arterial"]
@@ -2121,7 +2137,7 @@ def add_gcs(grid: pd.DataFrame, clif_dir: Path) -> pd.DataFrame:
     if not pa_path.exists():
         grid["gcs"] = np.nan
         return grid
-    pa = pd.read_parquet(pa_path)
+    pa = lower_categories(pd.read_parquet(pa_path))
     gcs = pa[pa["assessment_category"] == "gcs_total"][
         ["hospitalization_id", "recorded_dttm", "numerical_value"]
     ].copy()
@@ -2140,8 +2156,9 @@ def add_gcs(grid: pd.DataFrame, clif_dir: Path) -> pd.DataFrame:
 
 
 # Canonical respiratory device categories (SOFA-respiratory axis), Room Air
-# is the reference/no-support level for the regression covariate.
-_DEVICE_CATEGORIES = list(DEVICE_RANK_DICT.keys())
+# is the reference/no-support level for the regression covariate. Keyed by the lowercased
+# name so a site's device_category maps back to clifpy's spelling, which 05 relies on.
+_DEVICE_CATEGORIES = {d.lower(): d for d in DEVICE_RANK_DICT}
 
 
 def add_resp_support(grid: pd.DataFrame, clif_dir: Path) -> pd.DataFrame:
@@ -2155,14 +2172,12 @@ def add_resp_support(grid: pd.DataFrame, clif_dir: Path) -> pd.DataFrame:
         grid["fio2_set"] = np.nan
         return grid
 
-    resp = pd.read_parquet(resp_path)[
+    resp = lower_categories(pd.read_parquet(resp_path))[
         ["hospitalization_id", "recorded_dttm", "device_category", "fio2_set"]
     ].copy()
     resp = resp.rename(columns={"hospitalization_id": "stay_id"})
     resp["recorded_dttm"] = to_naive_utc(resp["recorded_dttm"])
-    resp["device_category"] = (
-        resp["device_category"].where(resp["device_category"].isin(_DEVICE_CATEGORIES))
-    )
+    resp["device_category"] = resp["device_category"].map(_DEVICE_CATEGORIES)
 
     g = grid[["stay_id", "time_hour", "end_time"]]
     resp_g = resp.merge(g, on="stay_id")
@@ -2234,7 +2249,7 @@ def add_fluids(grid: pd.DataFrame, clif_dir: Path, cohort: pd.DataFrame) -> pd.D
 
 
 def add_explicitly_stopped(grid: pd.DataFrame, clif_dir: Path) -> pd.DataFrame:
-    meds = pd.read_parquet(clif_dir / "clif_medication_admin_continuous.parquet")[
+    meds = lower_categories(pd.read_parquet(clif_dir / "clif_medication_admin_continuous.parquet"))[
         ["hospitalization_id", "admin_dttm", "med_category", "med_dose", "mar_action_name"]
     ].copy()
     meds = meds.rename(columns={"hospitalization_id": "stay_id"})
@@ -2268,7 +2283,7 @@ def add_explicitly_stopped(grid: pd.DataFrame, clif_dir: Path) -> pd.DataFrame:
 
 
 def add_mar_actions(grid: pd.DataFrame, clif_dir: Path) -> pd.DataFrame:
-    meds = pd.read_parquet(clif_dir / "clif_medication_admin_continuous.parquet")
+    meds = lower_categories(pd.read_parquet(clif_dir / "clif_medication_admin_continuous.parquet"))
 
     action_col = next(
         (c for c in ["mar_action_group", "mar_action_name"] if c in meds.columns),
@@ -2389,11 +2404,11 @@ def diagnose_ne_zero_at_t0(
     anchors = anchors[anchors["stay_id"].isin(zero_ids)]
 
     # Raw NE records (pre-conversion) at the anchoring timestamp
-    raw = pd.read_parquet(
+    raw = lower_categories(pd.read_parquet(
         clif_dir / "clif_medication_admin_continuous.parquet",
         columns=["hospitalization_id", "admin_dttm", "med_category",
                  "med_dose", "med_dose_unit"],
-    )
+    ))
     raw = raw[(raw["med_category"] == "norepinephrine") &
               raw["hospitalization_id"].isin(zero_ids)].copy()
     raw = raw.rename(columns={"hospitalization_id": "stay_id"})
