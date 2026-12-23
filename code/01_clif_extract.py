@@ -783,9 +783,10 @@ def get_mortality(clif_dir: Path) -> pd.DataFrame:
         m["discharge_category"].str.strip().str.lower().isin(_DEATH_DISCHARGE_CATEGORIES)
         | died_in_hosp
     ).astype(int)
-    m["deathtime"] = m["death_dttm"].where(
-        died_in_hosp, m["discharge_dttm"].where(m["hospital_death"] == 1)
-    )
+    # An expired stay keeps death_dttm even when it is charted shortly after discharge_dttm.
+    dead = m["hospital_death"] == 1
+    m["deathtime"] = m["death_dttm"].where(dead & m["death_dttm"].notna(),
+                                           m["discharge_dttm"].where(dead))
     return m[["hospitalization_id", "hospital_death", "deathtime",
               "discharge_dttm", "admission_dttm", "age_at_admission"]]
 
