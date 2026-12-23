@@ -236,6 +236,12 @@ if _cfg is None:
 SITE_NAME   = _args.site   if _args.site   else getattr(_cfg, "SITE_NAME", "UCMC")
 COHORT_NAME = _args.cohort
 OUTPUT_ROOT = Path(getattr(_cfg, "OUTPUT_ROOT", "."))
+LOCAL_TIMEZONE = getattr(_cfg, "LOCAL_TIMEZONE", None)
+if not LOCAL_TIMEZONE:
+    raise SystemExit(
+        'ERROR: LOCAL_TIMEZONE is not set in config/config.py (e.g. "America/Chicago").\n'
+        "It converts the UTC vasopressin start time to your site's local clock hour."
+    )
 
 PATIENT_LEVEL_DIR = OUTPUT_ROOT / "output" / f"patient_level_data_{SITE_NAME}"
 
@@ -485,7 +491,7 @@ else:
     pat["hospital_vaso_category"] = "typical_vaso_hospital"
     print("  No hospital_id column — all patients assigned typical_vaso_hospital")
 
-# Approximate clock hour of vasopressin initiation.
+# Approximate local clock hour (LOCAL_TIMEZONE) of vasopressin initiation; stored times are UTC.
 # trajectory_start (exact) used if available; else first_norepi_time is a proxy
 # (trajectory_start = first_norepi_time)
 _ref_col = "trajectory_start" if "trajectory_start" in pat.columns else "first_norepi_time"
@@ -494,7 +500,7 @@ if _ref_col == "first_norepi_time":
 _ref_dt  = pd.to_datetime(pat[_ref_col], utc=True, errors="coerce")
 _fvh     = pat["first_vaso_hour"].fillna(0)
 _vaso_clk = _ref_dt + pd.to_timedelta(_fvh.astype(float), unit="h")
-pat["vaso_clock_hour"] = _vaso_clk.dt.hour.where(pat["ever_vaso"] == 1)
+pat["vaso_clock_hour"] = _vaso_clk.dt.tz_convert(LOCAL_TIMEZONE).dt.hour.where(pat["ever_vaso"] == 1)
 
 # NEE dose bins (Analysis 1 uses full-trajectory max_nee; Analysis 0 uses pre_vaso_max_nee)
 pat["nee_dose_group"] = pd.cut(

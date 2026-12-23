@@ -3,7 +3,7 @@
 # Copy this file to config/config.py and fill in your site's paths.
 # The analysis scripts automatically load config/config.py at startup.
 #
-# Only CLIF_DIR and OUTPUT_ROOT need to change per site.
+# Only CLIF_DIR, OUTPUT_ROOT and LOCAL_TIMEZONE need to change per site.
 # All other values reflect the OVISS inclusion criteria and
 # should remain at their defaults unless your protocol differs.
 
@@ -26,9 +26,14 @@ CLIF_DIR = Path("/path/to/your/clif/2.1.0")
 OUTPUT_ROOT = Path("/path/to/your/project")
 # e.g. Windows: Path(r"C:\projects\epi-of-vaso")
 
+# Your site's IANA time zone (e.g. "America/New_York", "America/Los_Angeles").
+# Used only to report clock-hour outputs (hour of day at vasopressin start) in
+# local time; all other times stay UTC. Required by 04_epi_analysis.py.
+LOCAL_TIMEZONE = "America/Chicago"
+
 # --- Optional: adjust only if your protocol differs ---
 
-TIMEZONE = "UTC"          # Timezone for all datetime parsing
+TIMEZONE = "UTC"          # Must stay "UTC" (01 stops otherwise); use LOCAL_TIMEZONE for local clock hours
 TRAJECTORY_HOURS = 120    # Max hours of trajectory per patient
 NE_WINDOW_HOURS = 24      # NE start (t=0) must fall within ±this many hours of
                           #   the infection anchor (abx/blood-culture event)

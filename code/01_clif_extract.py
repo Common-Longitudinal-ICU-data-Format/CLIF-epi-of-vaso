@@ -117,6 +117,12 @@ if CLIF_DIR is None or OUTPUT_ROOT is None:
         "ERROR: CLIF_DIR and OUTPUT_ROOT are not configured.\n"
         "Copy config/config.example.py to config/config.py and set your site-specific paths."
     )
+if TIMEZONE != "UTC":
+    sys.exit(
+        f'ERROR: TIMEZONE is {TIMEZONE!r} in config/config.py but must stay "UTC".\n'
+        "This script converts every time to naive UTC; any other value shifts some times "
+        "against others.\nTo report clock hours in your site's local time, set LOCAL_TIMEZONE instead."
+    )
 
 PATIENT_LEVEL_DIR = OUTPUT_ROOT / "output" / f"patient_level_data_{SITE_NAME}"
 
