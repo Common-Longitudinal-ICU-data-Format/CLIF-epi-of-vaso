@@ -2566,6 +2566,7 @@ _COHORT_COLS = [
 def main():
     PATIENT_LEVEL_DIR.mkdir(parents=True, exist_ok=True)
 
+    plog.install_crash_reporter()
     plog.banner(
         f"01_clif_extract.py - {SITE_NAME}",
         site=SITE_NAME, clif_dir=CLIF_DIR, output=PATIENT_LEVEL_DIR,

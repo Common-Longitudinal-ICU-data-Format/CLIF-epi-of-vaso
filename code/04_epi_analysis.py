@@ -44,6 +44,7 @@ Usage:
 
 import sys
 import argparse
+import shutil
 import warnings
 from pathlib import Path
 
@@ -94,6 +95,7 @@ _args, _passthrough_args = _ap.parse_known_args()
 
 if _args.cohort == "both":
     import subprocess
+    _failed = []
     for _c in ("sepsis3", "rhee", "rhee_clifpy"):
         _cmd = [sys.executable, __file__, "--cohort", _c]
         if _args.site:
@@ -103,7 +105,10 @@ if _args.cohort == "both":
         print(f"[04_epi_analysis] $ {' '.join(_cmd)}", flush=True)
         _result = subprocess.run(_cmd)
         if _result.returncode != 0:
-            raise SystemExit(_result.returncode)
+            _failed.append(_c)
+    # One cohort failing must not stop the others, nor look like a clean run (exit 1 below).
+    if _failed:
+        print(f"\n[04_epi_analysis] {len(_failed)} cohort(s) FAILED: {', '.join(_failed)}")
 
     # Combined KM: ever-vaso vs never-vaso for both cohorts on one plot
     print("\n[04_epi_analysis] Combined KM: ever-vaso vs never-vaso, sepsis3 vs rhee...")
@@ -216,7 +221,7 @@ if _args.cohort == "both":
     _plt_km.close(_fig_km)
     print(f"  Saved {_out_km.name}")
 
-    raise SystemExit(0)
+    raise SystemExit(1 if _failed else 0)
 
 
 def _load_site_config():
@@ -250,8 +255,6 @@ COHORT_DIR = _av.cohort_dir_name(COHORT_NAME, WINDOW)
 
 OUT_DIR  = OUTPUT_ROOT / "output" / f"upload_to_box_{SITE_NAME}" / COHORT_DIR / "epi_analysis"
 PLOT_DIR = OUT_DIR.parent / "plots"          # all figures for this site/cohort
-OUT_DIR.mkdir(parents=True, exist_ok=True)
-PLOT_DIR.mkdir(parents=True, exist_ok=True)
 
 SITE_LOWER = SITE_NAME.lower()
 
@@ -275,6 +278,13 @@ if plog.require_inputs(**{
         f"ERROR: 04 needs 01's output for {SITE_NAME}. Run 01_clif_extract.py (or "
         f"01b_mimic_extract.py) first, then check OUTPUT_ROOT / SITE_NAME in config/config.py."
     )
+# Delete 04's previous tables and figures, so a crash below cannot leave them to be read as this
+# run's. Both folders are 04's alone (02 and 05 write elsewhere in the cohort folder). After the
+# input check, so a machine without this site's patient-level data never deletes anything.
+for _d in (OUT_DIR, PLOT_DIR):
+    if _d.exists():
+        shutil.rmtree(_d)
+    _d.mkdir(parents=True)
 
 # Clip NEE at this value for visualizations (true max is a data artefact ~5001)
 NEE_PLOT_CAP = 5.0
@@ -460,7 +470,7 @@ _HOSP_CAT_LABELS = {
     "typical_vaso_hospital": "10–50 % vaso ≤ 4 h (typical hospital)",
     "rare_vaso_hospital":    "<10 % vaso ≤ 4 h (rare-vaso hospital)",
 }
-if "hospital_id" in pat.columns:
+if "hospital_id" in pat.columns and pat["hospital_id"].notna().any():
     _hs = (
         pat.groupby("hospital_id", observed=True)
         .apply(lambda g: pd.Series({
@@ -483,7 +493,7 @@ if "hospital_id" in pat.columns:
 else:
     # Single-hospital site: treat it as "typical" so KM still runs
     pat["hospital_vaso_category"] = "typical_vaso_hospital"
-    print("  No hospital_id column — all patients assigned typical_vaso_hospital")
+    print("  No hospital_id values — all patients assigned typical_vaso_hospital")
 
 # Approximate clock hour of vasopressin initiation.
 # trajectory_start (exact) used if available; else first_norepi_time is a proxy
@@ -2598,7 +2608,10 @@ Q_LABELS = [
 ]
 initiators["nee_init_q"] = pd.Categorical(
     pd.cut(initiators["nee_at_init"], bins=Q_EDGES,
-           labels=Q_LABELS, right=True, include_lowest=True),
+           labels=Q_LABELS, right=True, include_lowest=True)
+    if len(set(Q_EDGES)) == len(Q_EDGES)
+    # tied quartiles (many identical doses) give duplicate edges: split the ties by rank instead
+    else pd.qcut(initiators["nee_at_init"].rank(method="first"), 4, labels=Q_LABELS),
     categories=Q_LABELS, ordered=True,
 )
 
@@ -2644,6 +2657,9 @@ for ax_idx, (col, label) in enumerate(INIT_FEATURES):
     grp_data  = [initiators[initiators["nee_init_q"] == q][col].dropna().values
                  for q in Q_LABELS]
     valid_idx = [i for i, d in enumerate(grp_data) if len(d) >= 5]
+    if not valid_idx:                 # feature not recorded at this site (e.g. no MAP or lactate)
+        ax.set_title(f"{label}\n(no data)", fontsize=9)
+        continue
 
     if valid_idx:
         parts = ax.violinplot(
@@ -3575,6 +3591,10 @@ try:
     ]).to_csv(AGG_DIR / "log_nee_at_init_lm_std.csv", index=False)
     print(f"  15/15 log_nee_at_init_lm.csv  (n={int(_mod15.nobs):,}; R²={_mod15.rsquared:.3f})")
 except Exception as _e15:
-    print(f"  15/15 skipped log_nee_at_init_lm: {_e15}")
+    # A stub where the table would be, so a failed fit is visible downstream, not a missing file.
+    # Error type only: the message can carry data values.
+    pd.DataFrame([{"model_status": "failed", "error_type": type(_e15).__name__}]).to_csv(
+        AGG_DIR / "log_nee_at_init_lm.csv", index=False)
+    print(f"  15/15 FAILED log_nee_at_init_lm ({type(_e15).__name__}), wrote a failed stub: {_e15}")
 
 plog.finish(f"tables in {AGG_DIR}, figures in {PLOT_DIR}")
