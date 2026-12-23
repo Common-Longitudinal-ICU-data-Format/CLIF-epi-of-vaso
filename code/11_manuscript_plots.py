@@ -21,7 +21,7 @@ only repeats their plotting, so nothing is recomputed that those scripts do not 
 
 Usage:
     uv run python code/11_manuscript_plots.py                    # sepsis3
-    uv run python code/11_manuscript_plots.py --cohort rhee      # supplement
+    uv run python code/11_manuscript_plots.py --cohort rhee_clifpy  # supplement
 """
 
 import argparse
@@ -40,7 +40,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 _ap = argparse.ArgumentParser()
-_ap.add_argument("--cohort", default="sepsis3", choices=["sepsis3", "rhee", "rhee_clifpy"])
+_ap.add_argument("--cohort", default="sepsis3", choices=["sepsis3", "rhee_clifpy"])
 _ap.add_argument("--skip", nargs="*", default=[], choices=["07", "08", "09", "12", "13"],
                  help="Skip re-running one of the figure scripts")
 

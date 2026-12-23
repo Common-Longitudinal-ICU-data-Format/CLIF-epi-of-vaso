@@ -55,7 +55,7 @@ Writes:  output/cross_site_results/<cohort>/   tables (CSV / JSON)
          output/cross_site_plots/<cohort>/     figures (shared with 07's plots)
 
 Usage:
-    uv run python code/08_cross_site_variation_analysis.py                 # all three cohorts
+    uv run python code/08_cross_site_variation_analysis.py                 # both cohorts
     uv run python code/08_cross_site_variation_analysis.py --cohort sepsis3
 """
 
@@ -83,7 +83,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import analysis_variants as _av                  # noqa: E402  (needs the path insert above)
 
 _ap = argparse.ArgumentParser()
-_ap.add_argument("--cohort", default="both", choices=["sepsis3", "rhee", "rhee_clifpy", "both"])
+_ap.add_argument("--cohort", default="both", choices=["sepsis3", "rhee_clifpy", "both"])
 _av.add_window_arg(_ap)
 _av.add_model_arg(_ap, allow_both=True)
 _args = _ap.parse_args()
@@ -1270,7 +1270,7 @@ def run_cohort(cohort: str, model: str) -> None:
 
 
 def main():
-    cohorts = ["sepsis3", "rhee", "rhee_clifpy"] if _args.cohort == "both" else [_args.cohort]
+    cohorts = ["sepsis3", "rhee_clifpy"] if _args.cohort == "both" else [_args.cohort]
     arms = _av.resolve_model_arms(_args.model)
     failed = []
     for model in arms:

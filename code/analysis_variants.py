@@ -2,7 +2,7 @@
 analysis_variants.py — the two analysis axes that produce parallel copies of the pipeline.
 
 Everything in the pipeline is run once per (window, model arm) pair. Both axes are
-orthogonal to the cohort definition (sepsis3 / rhee / rhee_clifpy), which already had its
+orthogonal to the cohort definition (sepsis3 / rhee_clifpy), which already had its
 own directory level, so they slot in around it:
 
     WINDOW AXIS  — which calendar years the analysis covers.
@@ -36,7 +36,7 @@ own directory level, so they slot in around it:
         output/cross_site_plots/sepsis3/models/<arm>/
 
 Why lactate is an arm rather than a covariate that is simply always in: lactate is a
-cohort-DEFINING variable for both Sepsis-3 and Rhee (both require >= 2 mmol/L at entry),
+cohort-DEFINING variable for Sepsis-3 (requires > 2 mmol/L at entry),
 so its lower tail is truncated by construction and conditioning on it is not a free
 choice. Keeping both fits lets the paper show what the covariate does rather than assert it.
 

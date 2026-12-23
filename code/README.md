@@ -1,6 +1,6 @@
 # code/ — analysis pipeline
 
-Paper-only pipeline for the vasopressin epidemiology manuscript (Sepsis-3 main; Rhee and
+Paper-only pipeline for the vasopressin epidemiology manuscript (Sepsis-3 main;
 Rhee-clifpy for sensitivity / supplement). Everything not on this list is in `../archive/`.
 
 Run order: per-site steps at every site (`run_pipeline.py`), then the coordinating-site steps
@@ -103,7 +103,7 @@ once per window, and 05 once per window per model arm.
 
 | Step | Script | What it does |
 |---|---|---|
-| 01 | `01_clif_extract.py` | Cohorts (Sepsis-3, Rhee, Rhee-clifpy) + hourly features from CLIF tables |
+| 01 | `01_clif_extract.py` | Cohorts (Sepsis-3, Rhee-clifpy) + hourly features from CLIF tables |
 | 01b | `01b_mimic_extract.py` | Same for MIMIC. Extracts all years once and writes two sites: `MIMIC-all` and `MIMIC-anchoryears` (2017–2019, 2020–2022) |
 | 02 | `02_site_summary.py` | Aggregate-only Table 1, by-vaso-status table, features at initiation (overall / by ICU / by hospital), split counts, filter counts, and `cohort_tables.json` (Tables 1–3 incl. Mann-Whitney U for van Elteren pooling), plus `secular_trend_by_year.csv` — the one output computed over **all** years (see the year-window section) |
 | 04 | `04_epi_analysis.py` | KM / CIF by NEE bin, dose contribution per drug, pressor counts, pressor strategy (counts, enrichment, survival, PSM), vasopressor combinations and timing. Aggregate CSVs in `<cohort>/epi_analysis/`, figures in `<cohort>/plots/` |
@@ -152,7 +152,7 @@ and the statsmodels fit cache is keyed by arm and cleared on every switch, so on
 matrix cannot be reused by the other.
 
 Why lactate is an arm rather than simply always in: it is a **cohort-defining** variable for
-both Sepsis-3 and Rhee, which require lactate >= 2 mmol/L at entry, so its lower tail is
+Sepsis-3, which requires lactate > 2 mmol/L at entry, so its lower tail is
 truncated by construction and conditioning on it is not a free choice. Keeping both fits lets
 the paper show what the covariate does instead of asserting it. Note also that `REF_LACTATE`
 (4.5 mmol/L) is currently **UCMC-only**, unlike the other `REF_*` values — re-derive it as the
@@ -341,7 +341,7 @@ never pooled.
 
 ## Tests
 
-`../tests/` unit-tests pieces of the 01 extraction (NE window, Rhee criteria, vasopressin timing).
+`../tests/` unit-tests pieces of the 01 extraction (NE window, vasopressin timing).
 
 ## Temporary
 

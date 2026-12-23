@@ -72,10 +72,10 @@ SITE_EXTRACT_SCRIPT = {
     "MIMIC-anchoryears": "01b_mimic_extract.py",
 }
 
-# Cohorts supported per site (MIMIC extract produces only sepsis3 + rhee, not rhee_clifpy)
+# Cohorts supported per site (MIMIC extract produces sepsis3 but not rhee_clifpy)
 SITE_COHORTS: dict[str, list[str]] = {
-    "MIMIC-all":         ["sepsis3", "rhee"],
-    "MIMIC-anchoryears": ["sepsis3", "rhee"],
+    "MIMIC-all":         ["sepsis3"],
+    "MIMIC-anchoryears": ["sepsis3"],
 }
 
 # scripts run once per cohort (accept --site / --cohort CLI args)
@@ -136,8 +136,8 @@ def main() -> None:
                      help="Sites to run, in order (default: SITE_NAME from config/config.py). "
                           "A site with no entry in CLIF_SITE_PATHS uses config.py's CLIF_DIR "
                           "as-is and is extracted with 01_clif_extract.py.")
-    ap.add_argument("--cohorts", nargs="+", default=["sepsis3", "rhee", "rhee_clifpy"],
-                     choices=["sepsis3", "rhee", "rhee_clifpy"],
+    ap.add_argument("--cohorts", nargs="+", default=["sepsis3", "rhee_clifpy"],
+                     choices=["sepsis3", "rhee_clifpy"],
                      help="Cohorts to run through 02/04")
     ap.add_argument("--steps", nargs="+", default=ALL_STEPS, choices=ALL_STEPS,
                      help="Which numbered steps to run (default: all)")

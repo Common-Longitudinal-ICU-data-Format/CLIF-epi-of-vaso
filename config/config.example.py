@@ -34,7 +34,7 @@ NE_WINDOW_HOURS = 24      # NE start (t=0) must fall within ±this many hours of
                           #   the infection anchor (abx/blood-culture event)
 MIN_NE_RECORDS = 2        # Min NE administration records required
 SOFA_THRESHOLD = 2.0      # Retained for compatibility; NOT an inclusion criterion
-LACTATE_THRESHOLD = 2.0   # Min lactate (mmol/L); Sepsis-3 requires >, Rhee >=
+LACTATE_THRESHOLD = 2.0   # Min lactate (mmol/L); Sepsis-3 requires >
 MAP_THRESHOLD = 65.0      # MAP threshold (mmHg) for vasopressor indication
 
 # --- Main-analysis year window -------------------------------------------------

@@ -5,7 +5,7 @@
 Federated-safe aggregate summary for a septic shock cohort.
 
 Reads (PHI, local only):
-  output/patient_level_data_<SITE>/cohort_<cohort>.parquet   (sepsis3 or rhee)
+  output/patient_level_data_<SITE>/cohort_<cohort>.parquet   (sepsis3 or rhee_clifpy)
   output/patient_level_data_<SITE>/features.parquet          (union; filtered here to cohort)
   output/patient_level_data_<SITE>/cohort_filter_counts_<cohort>.csv
 
@@ -26,8 +26,8 @@ Privacy guarantees
   - Continuous summaries rounded to 3 decimal places.
 
 Usage:
-    uv run python code/02_site_summary.py                     # runs both sepsis3 and rhee
-    uv run python code/02_site_summary.py --cohort rhee
+    uv run python code/02_site_summary.py                     # runs both sepsis3 and rhee_clifpy
+    uv run python code/02_site_summary.py --cohort rhee_clifpy
     uv run python code/02_site_summary.py --cohort sepsis3 --site MIMIC
 """
 
@@ -68,15 +68,15 @@ import argparse as _ap
 _parser = _ap.ArgumentParser(add_help=False)
 _parser.add_argument("--site",   default=None, help="Override SITE_NAME from config")
 _parser.add_argument("--cohort", default="both",
-                     choices=["sepsis3", "rhee", "rhee_clifpy", "both"],
+                     choices=["sepsis3", "rhee_clifpy", "both"],
                      help="Which cohort file to read (cohort_<cohort>.parquet); "
-                          "'both' (default) runs sepsis3, rhee, and rhee_clifpy")
+                          "'both' (default) runs sepsis3 and rhee_clifpy")
 _av.add_window_arg(_parser)
 _cli_args, _passthrough_args = _parser.parse_known_args()
 
 if _cli_args.cohort == "both":
     import subprocess
-    for _c in ("sepsis3", "rhee", "rhee_clifpy"):
+    for _c in ("sepsis3", "rhee_clifpy"):
         _cmd = [sys.executable, __file__, "--cohort", _c]
         if _cli_args.site:
             _cmd += ["--site", _cli_args.site]

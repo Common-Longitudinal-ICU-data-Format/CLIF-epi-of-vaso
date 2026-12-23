@@ -139,7 +139,7 @@ def main() -> None:
     ap.add_argument("--steps", nargs="+", default=DEFAULT_STEPS, choices=list(STEPS),
                      help="Which steps to run (default: 07 08 14 09 10 12 11 tbl; 13 is optional)")
     ap.add_argument("--cohort", default="both",
-                     choices=["sepsis3", "rhee", "rhee_clifpy", "both"],
+                     choices=["sepsis3", "rhee_clifpy", "both"],
                      help="Cohort passed to steps 07/08/14/09/10/11")
     ap.add_argument("--keep-going", action="store_true",
                      help="Continue with the remaining steps if one fails (a summary is printed at the end)")
