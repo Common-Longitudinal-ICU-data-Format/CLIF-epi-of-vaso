@@ -2181,7 +2181,8 @@ def add_resp_support(grid: pd.DataFrame, clif_dir: Path) -> pd.DataFrame:
 def add_fluids(grid: pd.DataFrame, clif_dir: Path, cohort: pd.DataFrame) -> pd.DataFrame:
     meds = pd.read_parquet(clif_dir / "clif_medication_admin_continuous.parquet")
 
-    all_fl = meds[meds["med_group"] == "fluids_electrolytes"][
+    group_lo = meds["med_group"].str.lower().str.strip()
+    all_fl = meds[group_lo == "fluids_electrolytes"][
         ["hospitalization_id", "admin_dttm", "med_category",
          "med_dose", "med_dose_unit", "mar_action_category"]
     ].copy()
@@ -2199,16 +2200,35 @@ def add_fluids(grid: pd.DataFrame, clif_dir: Path, cohort: pd.DataFrame) -> pd.D
     is_stop = (action_lo == "stop") | (all_fl["med_dose"].fillna(-1) == 0.0)
     all_fl.loc[is_stop, "end_dttm"] = all_fl.loc[is_stop, "admin_dttm"]
 
-    unit_norm = all_fl["med_dose_unit"].str.lower().str.strip()
-    fluids = all_fl[
-        all_fl["med_dose"].notna() &
-        unit_norm.isin(["ml/hr", "ml/kg/hr"]) &
-        ~is_stop
-    ].copy()
+    # "mL/hour" (MIMIC style) and "ml/h" mean ml/hr
+    unit_norm = (all_fl["med_dose_unit"].str.lower().str.strip()
+                 .str.replace(r"/h(our)?$", "/hr", regex=True))
+    has_dose = all_fl["med_dose"].notna()
+    unit_ok = unit_norm.isin(["ml/hr", "ml/kg/hr"])
+    fluids = all_fl[has_dose & unit_ok & ~is_stop].copy()
+
+    # Rows kept vs dropped (first failing reason), so a site whose fluids come
+    # out 0 for every patient can see why (#17).
+    unit_bad = ~is_stop & has_dose & ~unit_ok
+    n_dropped = {
+        "med_group not fluids_electrolytes": len(meds) - len(all_fl),
+        "stop action or zero dose (only ends the prior rate)": int(is_stop.sum()),
+        "missing dose": int((~is_stop & ~has_dose).sum()),
+        "unit not ml/hr or ml/kg/hr": int(unit_bad.sum()),
+    }
+    print(f"  Fluids: kept {len(fluids):,} of {len(meds):,} continuous-med rows")
+    for reason, n in n_dropped.items():
+        print(f"    dropped, {reason}: {n:,}")
+    if unit_bad.any():
+        bad_units = all_fl.loc[unit_bad, "med_dose_unit"].fillna("<missing>").value_counts()
+        print(f"    units of rows dropped for unit: {bad_units.to_dict()}")
+    if fluids.empty:
+        print("  WARNING: no fluid rows kept, so fluids will be 0 for every patient. "
+              f"med_group values seen: {meds['med_group'].value_counts(dropna=False).to_dict()}")
 
     weight_map = cohort.set_index("stay_id")["weight"].fillna(_ASSUMED_WEIGHT_KG)
     fluids["weight_kg"] = fluids["stay_id"].map(weight_map).fillna(_ASSUMED_WEIGHT_KG)
-    per_kg = fluids["med_dose_unit"].str.lower().str.strip() == "ml/kg/hr"
+    per_kg = unit_norm.loc[fluids.index] == "ml/kg/hr"
     fluids.loc[per_kg, "med_dose"] = fluids.loc[per_kg, "med_dose"] * fluids.loc[per_kg, "weight_kg"]
     fluids = fluids.drop(columns=["med_dose_unit", "weight_kg", "mar_action_category"])
 
