@@ -2579,11 +2579,10 @@ def main():
     _REQUIRED_TABLES = (
         "hospitalization", "adt", "patient", "vitals", "labs",
         "medication_admin_continuous", "medication_admin_intermittent",
-        "microbiology_culture", "crrt_therapy",
+        "microbiology_culture", "crrt_therapy", "respiratory_support",
     )
     _OPTIONAL_TABLES = (
         "patient_assessments",   # GCS
-        "respiratory_support",   # device_category / FiO2
         "hospital_diagnosis",    # CCI + comorbidities
         "patient_procedures",    # CVC placement
     )
