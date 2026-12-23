@@ -2383,7 +2383,10 @@ def run_for_cohort(cohort_label: str):
         "year_max":           YEAR_MAX,
         "per_site_model":     model,                    # PRIMARY: GLMM where it converged, else the GLM
         "per_site_model_glm": model_glm,                # the fixed-effects-only GLM, for comparison
-        "per_site_glmm":      glmm,                     # full GLMM result incl. variance components (None if unavailable)
+        # GLMM result incl. variance components (None if unavailable). Its per-level random effects
+        # are left out: they are unfiltered; per_site_random_effects below has them at the floor.
+        "per_site_glmm":      (None if glmm is None
+                               else {k: v for k, v in glmm.items() if k != "random_effects"}),
         # Per-level shrunken (empirical-Bayes) intercepts for ICU unit / hospital, filtered
         # to the disclosure floor. Read by 14_caterpillar_variation.py; [] where the GLMM
         # was not fit or the R side produced no ranef block.
