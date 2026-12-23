@@ -769,7 +769,7 @@ def get_mortality(clif_dir: Path) -> pd.DataFrame:
         ["patient_id", "hospitalization_id", "discharge_category", "discharge_dttm",
          "admission_dttm", "age_at_admission"]
     ]
-    m = hosp.merge(patient, on="patient_id", how="left")
+    m = hosp.merge(patient, on="patient_id", how="left", validate="many_to_one")
     m["hospital_death"] = (
         (m["discharge_category"] == "Expired") | m["death_dttm"].notna()
     ).astype(int)
@@ -789,7 +789,8 @@ def get_demographics(clif_dir: Path, stay_ids: set) -> pd.DataFrame:
     hosp = pd.read_parquet(clif_dir / "clif_hospitalization.parquet")[
         ["patient_id", "hospitalization_id"]
     ]
-    demo = hosp[hosp["hospitalization_id"].isin(stay_ids)].merge(patient, on="patient_id", how="left")
+    demo = hosp[hosp["hospitalization_id"].isin(stay_ids)].merge(
+        patient, on="patient_id", how="left", validate="many_to_one")
     demo = demo.rename(columns={"hospitalization_id": "stay_id"})
     demo["gender"] = demo["sex_category"].map({"Male": "M", "Female": "F"})
     demo["race"] = demo.apply(
@@ -1951,6 +1952,11 @@ def _load_and_convert_meds(co: ClifOrchestrator, stay_ids: list) -> pd.DataFrame
             .rename(columns={"vital_value": "weight_kg"})
             .sort_values("recorded_dttm")
         )
+        # merge_asof below cannot take a null time key
+        n_untimed = int(w_df["recorded_dttm"].isna().sum())
+        if n_untimed:
+            print(f"  Dropped {n_untimed:,} weight rows with no recorded_dttm")
+            w_df = w_df.dropna(subset=["recorded_dttm"])
         if not w_df.empty:
             med_df = co.medication_admin_continuous.df.copy().sort_values("admin_dttm")
             med_keys = med_df[["hospitalization_id", "admin_dttm"]].dropna(subset=["admin_dttm"]).drop_duplicates()
@@ -2596,6 +2602,14 @@ def main():
             f"{', '.join(_missing)}.\nCheck CLIF_DIR in config/config.py and that the "
             f"directory holds CLIF 2.1 parquet files named clif_<table>.parquet."
         )
+    # A repeated patient_id duplicates every stay joined to it (#11); stop before any work.
+    _n_dup_pat = int(pd.read_parquet(CLIF_DIR / "clif_patient.parquet", columns=["patient_id"])
+                     ["patient_id"].duplicated().sum())
+    if _n_dup_pat:
+        raise SystemExit(
+            f"ERROR: clif_patient.parquet has {_n_dup_pat:,} duplicated patient_id row(s); "
+            f"01 needs one row per patient. De-duplicate the patient table and rerun."
+        )
     _absent_optional = [n for n in _OPTIONAL_TABLES
                         if not (CLIF_DIR / f"clif_{n}.parquet").exists()]
     if _absent_optional:
@@ -2615,6 +2629,13 @@ def main():
     plog.configure("01-A", total=15)
     (cohort_s3, cohort_rhee, cohort_rhee_clifpy,
      filter_s3, filter_rhee, filter_rhee_clifpy) = build_cohort(CLIF_DIR, co)
+    # 02 and 04 assume one row per stay; stop before anything is written (#11).
+    for _name, _df in [("Sepsis-3", cohort_s3), ("Rhee", cohort_rhee),
+                       ("Rhee-clifpy", cohort_rhee_clifpy)]:
+        _n_dup = int(_df["stay_id"].duplicated().sum())
+        if _n_dup:
+            raise SystemExit(f"ERROR: {_name} cohort has {_n_dup:,} duplicated stay_id row(s); "
+                             f"expected one row per stay.")
 
     print(f"\nSepsis-3 cohort:    {len(cohort_s3):,} patients  "
           f"(mortality {cohort_s3['hospital_death'].mean():.1%})")
