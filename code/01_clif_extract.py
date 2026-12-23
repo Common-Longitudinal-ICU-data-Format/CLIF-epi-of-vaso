@@ -2200,7 +2200,9 @@ def add_fluids(grid: pd.DataFrame, clif_dir: Path, cohort: pd.DataFrame) -> pd.D
     is_stop = (action_lo == "stop") | (all_fl["med_dose"].fillna(-1) == 0.0)
     all_fl.loc[is_stop, "end_dttm"] = all_fl.loc[is_stop, "admin_dttm"]
 
-    unit_norm = all_fl["med_dose_unit"].str.lower().str.strip()
+    # "mL/hour" (MIMIC style) and "ml/h" mean ml/hr
+    unit_norm = (all_fl["med_dose_unit"].str.lower().str.strip()
+                 .str.replace(r"/h(our)?$", "/hr", regex=True))
     has_dose = all_fl["med_dose"].notna()
     unit_ok = unit_norm.isin(["ml/hr", "ml/kg/hr"])
     fluids = all_fl[has_dose & unit_ok & ~is_stop].copy()
@@ -2226,7 +2228,7 @@ def add_fluids(grid: pd.DataFrame, clif_dir: Path, cohort: pd.DataFrame) -> pd.D
 
     weight_map = cohort.set_index("stay_id")["weight"].fillna(_ASSUMED_WEIGHT_KG)
     fluids["weight_kg"] = fluids["stay_id"].map(weight_map).fillna(_ASSUMED_WEIGHT_KG)
-    per_kg = fluids["med_dose_unit"].str.lower().str.strip() == "ml/kg/hr"
+    per_kg = unit_norm.loc[fluids.index] == "ml/kg/hr"
     fluids.loc[per_kg, "med_dose"] = fluids.loc[per_kg, "med_dose"] * fluids.loc[per_kg, "weight_kg"]
     fluids = fluids.drop(columns=["med_dose_unit", "weight_kg", "mar_action_category"])
 
