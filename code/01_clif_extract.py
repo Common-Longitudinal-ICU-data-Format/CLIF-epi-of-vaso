@@ -763,6 +763,11 @@ def get_location_at_end(clif_dir: Path, cohort: pd.DataFrame) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 # Phase A-5: Mortality, demographics, trajectory helpers
 # ---------------------------------------------------------------------------
+# discharge_category values (lowercase) that count as in-hospital death.
+# Open (#6): add "hospice" here to count discharge to hospice as death.
+_DEATH_DISCHARGE_CATEGORIES = {"expired"}
+
+
 def get_mortality(clif_dir: Path) -> pd.DataFrame:
     patient = pd.read_parquet(clif_dir / "clif_patient.parquet")[["patient_id", "death_dttm"]]
     hosp = pd.read_parquet(clif_dir / "clif_hospitalization.parquet")[
@@ -770,14 +775,18 @@ def get_mortality(clif_dir: Path) -> pd.DataFrame:
          "admission_dttm", "age_at_admission"]
     ]
     m = hosp.merge(patient, on="patient_id", how="left")
-    m["hospital_death"] = (
-        (m["discharge_category"] == "Expired") | m["death_dttm"].notna()
-    ).astype(int)
-    m["deathtime"] = m.apply(
-        lambda r: r["death_dttm"] if pd.notna(r["death_dttm"])
-        else (r["discharge_dttm"] if r["hospital_death"] == 1 else pd.NaT),
-        axis=1,
+    # death_dttm is one date per patient (often registry-linked): count it only on/before this discharge
+    died_in_hosp = m["death_dttm"].notna() & (
+        tz_coerce(m["death_dttm"], TIMEZONE) <= tz_coerce(m["discharge_dttm"], TIMEZONE)
     )
+    m["hospital_death"] = (
+        m["discharge_category"].str.strip().str.lower().isin(_DEATH_DISCHARGE_CATEGORIES)
+        | died_in_hosp
+    ).astype(int)
+    # An expired stay keeps death_dttm even when it is charted shortly after discharge_dttm.
+    dead = m["hospital_death"] == 1
+    m["deathtime"] = m["death_dttm"].where(dead & m["death_dttm"].notna(),
+                                           m["discharge_dttm"].where(dead))
     return m[["hospitalization_id", "hospital_death", "deathtime",
               "discharge_dttm", "admission_dttm", "age_at_admission"]]
 
