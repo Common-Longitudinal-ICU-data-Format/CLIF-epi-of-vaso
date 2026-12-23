@@ -73,7 +73,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import analysis_variants as _av                  # noqa: E402  (needs the path insert above)
 
 _ap = argparse.ArgumentParser()
-_ap.add_argument("--cohort", default="both", choices=["sepsis3", "rhee", "rhee_clifpy", "both"])
+_ap.add_argument("--cohort", default="both", choices=["sepsis3", "rhee_clifpy", "both"])
 _av.add_window_arg(_ap)
 _args = _ap.parse_args()
 
@@ -103,7 +103,7 @@ NOT_POOLED = {"MIMIC-all"}      # shown, never pooled: it contains every MIMIC-a
 
 def pool_sites(sites: list) -> list:
     return [x for x in sites if x not in NOT_POOLED]
-COHORT_LABELS = {"sepsis3": "Sepsis-3 (CMS)", "rhee": "Rhee/CDC ASE", "rhee_clifpy": "Rhee/CDC ASE (clifpy)"}
+COHORT_LABELS = {"sepsis3": "Sepsis-3 (CMS)", "rhee_clifpy": "Rhee/CDC ASE (clifpy)"}
 
 DRUG_ORDER = ["VASO", "NE", "PHENYL", "DOPA", "EPI", "ANGII"]
 DRUG_NAME = {"VASO": "Vasopressin", "NE": "Norepinephrine", "PHENYL": "Phenylephrine",
@@ -562,7 +562,7 @@ def run_cohort(cohort: str):
 
 def main():
     failed = []
-    for c in (["sepsis3", "rhee", "rhee_clifpy"] if _args.cohort == "both" else [_args.cohort]):
+    for c in (["sepsis3", "rhee_clifpy"] if _args.cohort == "both" else [_args.cohort]):
         try:
             run_cohort(c)
         except Exception:

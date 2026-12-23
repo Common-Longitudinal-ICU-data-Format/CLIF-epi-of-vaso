@@ -1,6 +1,6 @@
 # Epidemiology of Vasopressin in Septic Shock
 
-Federated multi-site analysis of vasopressin initiation patterns in ICU patients meeting septic shock criteria under three cohort definitions: Sepsis-3 (CMS), Rhee/CDC Adult Sepsis Event (hand-coded), and Rhee/CDC ASE (clifpy implementation).
+Federated multi-site analysis of vasopressin initiation patterns in ICU patients meeting septic shock criteria under two cohort definitions: Sepsis-3 (CMS) and Rhee/CDC Adult Sepsis Event (clifpy implementation).
 
 ## CLIF VERSION
 
@@ -92,17 +92,16 @@ The [clifpy](https://common-longitudinal-icu-data-format.github.io/clifpy/) pack
 
 ## Cohort identification
 
-All three cohorts share the same t=0 anchor: the **first norepinephrine administration** (≥`MIN_NE_RECORDS` = 2 NE records in `medication_admin_continuous`).
+Both cohorts share the same t=0 anchor: the **first norepinephrine administration** (≥`MIN_NE_RECORDS` = 2 NE records in `medication_admin_continuous`).
 
 Each definition first identifies an **infection anchor** from antibiotics and blood cultures, then requires **t=0 to fall within ±`NE_WINDOW_HOURS` (24 h) of that anchor**. The window is two-sided and inclusive: NE may start before or after the infection event. When a patient has several qualifying infection anchors, candidates are restricted to those inside the window and the earliest remaining one is kept — so a patient qualifies on *any* in-window anchor, not only the earliest overall.
 
 | Cohort | Key criteria |
 |--------|-------------|
 | **sepsis3** | CMS qualifying IV abx + blood culture within 24 h of each other (anchor = earlier of the pair); NE start within ±24 h of the anchor; lactate > 2 mmol/L within ±24 h of the anchor |
-| **rhee** | Blood culture within ±24 h of NE start (anchor = earliest in-window culture); first qualifying IV abx within 2 calendar days of the culture; ≥4 consecutive qualifying antibiotic calendar days (≤1-day gap) or course ends ≤1 day before discharge/death; lactate ≥ 2 mmol/L within ±24 h of NE start |
 | **rhee_clifpy** | clifpy `compute_ase` (include_lactate=True, apply_rit=True); ASE episode's blood culture within ±24 h of NE start; lactate ≥ 2 is one of six optional organ-dysfunction criteria rather than a hard filter |
 
-**Shared exclusion:** patients whose ADT `location_category` at t=0 is an OR / procedure room / PACU are dropped from all three cohorts.
+**Shared exclusion:** patients whose ADT `location_category` at t=0 is an OR / procedure room / PACU are dropped from both cohorts.
 
 **Not exclusions** (both are retained and flagged, so they can be analysed rather than silently dropped):
 
@@ -136,7 +135,7 @@ The second command must print a path, not `NOT FOUND`. See
 ### Running the steps
 
 Run the steps below one at a time, in order (01 -> 02 -> 04 -> 05), for the `SITE_NAME` in
-your `config/config.py`, repeating each cohort-specific step for all three cohorts.
+your `config/config.py`, repeating each cohort-specific step for both cohorts.
 
 Every step prints timed checkpoints, so a long run says where it is and a failure says which
 stage it died in:
@@ -157,8 +156,8 @@ duration. Capture the console output (`> run.log 2>&1`) and send it along if a s
 uv run python code/01_clif_extract.py
 ```
 
-Writes `cohort_sepsis3.parquet`, `cohort_rhee.parquet`, `cohort_rhee_clifpy.parquet`,
-`features.parquet`, three `cohort_filter_counts_<cohort>.csv` files, and
+Writes `cohort_sepsis3.parquet`, `cohort_rhee_clifpy.parquet`,
+`features.parquet`, two `cohort_filter_counts_<cohort>.csv` files, and
 `ne_zero_at_t0_diagnostic.csv` to `output/patient_level_data_<SITE>/`.
 **These never leave the site.** The required CLIF tables are checked before any work starts,
 so a wrong `CLIF_DIR` fails in the first second rather than mid-extract.
@@ -176,7 +175,7 @@ uv run python code/02_site_summary.py
 Writes the aggregate tables — filter counts, split counts, Table 1, features at initiation
 (overall / by ICU type / by hospital), `cohort_tables.json` (Tables 1-3) and the all-years
 `secular_trend_by_year.csv` supplement — to `output/upload_to_box_<SITE>/<cohort>/`.
-Repeat with `--cohort rhee` and `--cohort rhee_clifpy`.
+Repeat with `--cohort rhee_clifpy`.
 
 ### 5. Run the epidemiological analysis (step 04)
 
@@ -212,15 +211,13 @@ patient-level data.
 output/
   patient_level_data_<SITE>/         # PHI intermediate — NEVER share
     cohort_sepsis3.parquet
-    cohort_rhee.parquet
     cohort_rhee_clifpy.parquet
     cohort_filter_counts_sepsis3.csv
-    cohort_filter_counts_rhee.csv
     cohort_filter_counts_rhee_clifpy.csv
     ne_zero_at_t0_diagnostic.csv       # NE>0 at t=0 invariant audit
     features.parquet
   upload_to_box_<SITE>/              # Aggregate results — SHARE THIS FOLDER
-    <cohort>/                         # sepsis3/ or rhee/ or rhee_clifpy/
+    <cohort>/                         # sepsis3/ or rhee_clifpy/
                                       #   (+ <cohort>_allyears/ under --window all)
       cohort_filter_counts_<cohort>.csv   ← 02_site_summary.py
       split_counts.csv                    ← 02_site_summary.py

@@ -494,7 +494,7 @@ def run_model_diagnostics(
     model_name  : short label, e.g. "site_cloglog_vaso_start"
     script      : source script filename
     out_dir     : directory to write diagnostics files
-    cohort      : cohort label (sepsis3 / rhee / …)
+    cohort      : cohort label (sepsis3 / rhee_clifpy)
     site        : site name
     group_col   : column in X+y DataFrame used to split groups for balance
     cont_cols   : list of continuous covariate names for balance

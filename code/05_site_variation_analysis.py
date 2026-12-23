@@ -60,8 +60,8 @@ Outputs: output/upload_to_box_<SITE>/<cohort>[_allyears]/models/<base|lactate>/
 
 Usage:
   uv run python code/05_site_variation_analysis.py --site UCMC
-  uv run python code/05_site_variation_analysis.py --cohort rhee
-  uv run python code/05_site_variation_analysis.py --cohort both  # default: sepsis3, rhee, rhee_clifpy
+  uv run python code/05_site_variation_analysis.py --cohort rhee_clifpy
+  uv run python code/05_site_variation_analysis.py --cohort both  # default: sepsis3, rhee_clifpy
 """
 
 import argparse
@@ -381,7 +381,7 @@ BASE_DIR = Path(__file__).parent.parent
 
 _ap = argparse.ArgumentParser(add_help=False)
 _ap.add_argument("--site",   default=None)
-_ap.add_argument("--cohort", default="both", choices=["sepsis3", "rhee", "rhee_clifpy", "both"])
+_ap.add_argument("--cohort", default="both", choices=["sepsis3", "rhee_clifpy", "both"])
 _av.add_window_arg(_ap)
 _av.add_model_arg(_ap, allow_both=True)
 _args, _ = _ap.parse_known_args()
@@ -415,7 +415,7 @@ PATIENT_LEVEL_DIR = OUTPUT_ROOT / "output" / f"patient_level_data_{SITE_NAME}"
 WINDOW = _args.window
 YEAR_MIN, YEAR_MAX = _av.window_bounds(WINDOW, _cfg)
 
-_COHORT_LABELS = {"sepsis3": "Sepsis-3 (CMS)", "rhee": "Rhee/CDC ASE", "rhee_clifpy": "Rhee/CDC ASE (clifpy)"}
+_COHORT_LABELS = {"sepsis3": "Sepsis-3 (CMS)", "rhee_clifpy": "Rhee/CDC ASE (clifpy)"}
 
 # Reference patient for Approach 2 plots. SOFA components replace the aggregate SOFA score
 # (see fit_site_logistic) so NEE's mechanical overlap with the cardiovascular SOFA axis is
@@ -458,8 +458,8 @@ REF_GCS       = 7.0
 # Lactate is not a SOFA component, so unlike the rest of _CONT_COLS it is not part of the
 # "SOFA components replace aggregate SOFA" decomposition; it is an additional marker of
 # tissue hypoperfusion that clinicians see when deciding to add a second vasopressor.
-# It is also a cohort-defining variable for Sepsis-3 and Rhee (both require lactate >= 2 at
-# entry), which truncates its lower tail in those cohorts -- the reason the no-lactate arm
+# It is also a cohort-defining variable for Sepsis-3 (requires lactate > 2 at entry),
+# which truncates its lower tail in that cohort -- the reason the no-lactate arm
 # is kept as a comparator rather than retired.
 #
 # Do not assign to this directly: call _set_model_arm(), which keeps the derived column
@@ -2403,7 +2403,7 @@ def run_for_cohort(cohort_label: str):
 
 
 def main():
-    cohorts = ["sepsis3", "rhee", "rhee_clifpy"] if COHORT_ARG == "both" else [COHORT_ARG]
+    cohorts = ["sepsis3", "rhee_clifpy"] if COHORT_ARG == "both" else [COHORT_ARG]
     arms = _av.resolve_model_arms(_args.model)
 
     # Arm is the OUTER loop: _set_model_arm rebinds module globals and clears the fit cache,

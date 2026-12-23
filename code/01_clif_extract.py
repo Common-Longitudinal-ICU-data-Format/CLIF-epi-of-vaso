@@ -3,19 +3,12 @@
 """
 CLIF 2.1.0 cohort identification and hourly feature extraction.
 
-Three cohorts are identified, all anchored at t=0 = first NE administration:
+Two cohorts are identified, both anchored at t=0 = first NE administration:
 
   Sepsis-3 (CMS): CMS qualifying IV abx + blood culture within 24 h of each other
                   + lactate > 2 mmol/L, all within ±24 h of NE start.
                   Filter cascade shows each sub-step (culture in window → abx in
                   window → paired within 24h → elevated lactate).
-
-  Rhee/CDC ASE (hand-coded):
-                  Blood culture within ±24 h of NE start
-                  + first qualifying IV abx within 2 calendar days of culture
-                  + ≥4 consecutive qualifying antibiotic days (≤1-day gap allowed),
-                    or antibiotic course running until ≤1 day before discharge/death
-                  + lactate >= 2 mmol/L within ±24 h of NE start.
 
   Rhee/CDC ASE (clifpy):
                   clifpy.utils.ase.compute_ase output (blood culture + QAD +
@@ -28,11 +21,9 @@ Three cohorts are identified, all anchored at t=0 = first NE administration:
 
 Outputs (OUTPUT_ROOT/output/patient_level_data_<SITE_NAME>/ — PHI, local only):
   cohort_sepsis3.parquet        — Sepsis-3 cohort demographics and outcomes
-  cohort_rhee.parquet           — Rhee/CDC ASE cohort demographics and outcomes
   cohort_rhee_clifpy.parquet    — Rhee/CDC ASE (clifpy) cohort
-  features.parquet              — hourly features for union of all three cohorts
+  features.parquet              — hourly features for union of both cohorts
   cohort_filter_counts_sepsis3.csv
-  cohort_filter_counts_rhee.csv
   cohort_filter_counts_rhee_clifpy.csv
 """
 
@@ -355,166 +346,6 @@ def identify_sepsis3_cohort(
     infection = infection[infection["hospitalization_id"].isin(elevated_ids)].copy()
     infection = infection.merge(initial_lac, on="hospitalization_id", how="left")
     return infection, _build_steps(len(infection))
-
-
-# ---------------------------------------------------------------------------
-# Phase A-3b: Rhee/CDC ASE cohort — hand-coded ("rhee")
-# ---------------------------------------------------------------------------
-def identify_rhee_cohort(
-    clif_dir: Path,
-    ne_df: pd.DataFrame,
-    mortality_df: pd.DataFrame,
-    window_hours: int = 24,
-) -> tuple:
-    """Rhee/CDC Adult Sepsis Event criteria, anchored on the infection event:
-      1. Blood culture drawn within ±window_hours of NE start (t=0)
-      2. First qualifying IV abx within 2 calendar days of culture date
-      3. ≥4 consecutive qualifying antibiotic calendar days (≤1-day gap allowed),
-         OR antibiotic course runs until ≤1 day before discharge/death
-
-    Candidate cultures are restricted to the ±window_hours window around NE start
-    before the earliest one is chosen, so a patient qualifies if ANY blood culture
-    sits within the window; the QAD logic then runs from that culture.
-
-    Returns: (result_df, step_counts)
-      result_df — hospitalization_id, blood_culture_dttm
-      step_counts — filter-cascade rows for the culture window and QAD criteria
-    """
-    def _empty() -> tuple:
-        return (
-            pd.DataFrame(columns=["hospitalization_id", "blood_culture_dttm"]),
-            [{"step": (f"No blood culture within ±{window_hours} h of NE start"
-                       " (excluded)"),
-              "n_hospitalizations": len(ne_df)},
-             {"step": (f"Blood culture within ±{window_hours} h of NE start"),
-              "n_hospitalizations": 0},
-             {"step": ("Rhee/CDC ASE: <4 consecutive qualifying abx days"
-                       " and course not ended near discharge/death (excluded)"),
-              "n_hospitalizations": 0}],
-        )
-
-    abx = get_abx_records(clif_dir)
-    blood_cx = get_blood_cultures(clif_dir)
-
-    ne = ne_df[["hospitalization_id", "first_norepi_time"]].copy()
-    ne["t0"] = to_naive_utc(pd.to_datetime(ne["first_norepi_time"], utc=True))
-
-    # Step 1: Blood culture within ±window_hours of NE start (t=0)
-    cx_win = blood_cx.merge(ne[["hospitalization_id", "t0"]], on="hospitalization_id").copy()
-    cx_win["ne_to_culture_h"] = (
-        (cx_win["t0"] - cx_win["collect_dttm"]).dt.total_seconds().abs() / 3600
-    )
-    cx_win = cx_win[cx_win["ne_to_culture_h"] <= window_hours]
-    if cx_win.empty:
-        return _empty()
-
-    n_cx_win = cx_win["hospitalization_id"].nunique()
-    steps = [
-        {"step": f"No blood culture within ±{window_hours} h of NE start (excluded)",
-         "n_hospitalizations": len(ne_df) - n_cx_win},
-        {"step": f"Blood culture within ±{window_hours} h of NE start",
-         "n_hospitalizations": n_cx_win},
-    ]
-
-    earliest_cx = (cx_win.sort_values("collect_dttm")
-                         .groupby("hospitalization_id")
-                         .first()
-                         .reset_index()[["hospitalization_id", "collect_dttm", "culture_date"]])
-
-    # Step 2: First qualifying IV abx within 2 calendar days of culture
-    abx_cx = abx.merge(earliest_cx[["hospitalization_id", "culture_date"]], on="hospitalization_id")
-    abx_cx["day_diff"] = (
-        pd.to_datetime(abx_cx["abx_date"]) -
-        pd.to_datetime(abx_cx["culture_date"])
-    ).dt.days.abs()
-    qualifying_abx = abx_cx[abx_cx["day_diff"] <= 2].copy()
-    if qualifying_abx.empty:
-        steps.append({
-            "step": ("Rhee/CDC ASE: <4 consecutive qualifying abx days"
-                     " and course not ended near discharge/death (excluded)"),
-            "n_hospitalizations": n_cx_win,
-        })
-        return pd.DataFrame(columns=["hospitalization_id", "blood_culture_dttm"]), steps
-
-    first_abx = (qualifying_abx.sort_values("abx_date")
-                                .groupby("hospitalization_id")["abx_date"]
-                                .first()
-                                .reset_index()
-                                .rename(columns={"abx_date": "first_abx_date"}))
-
-    candidates = earliest_cx.merge(first_abx, on="hospitalization_id")
-    if candidates.empty:
-        steps.append({
-            "step": ("Rhee/CDC ASE: <4 consecutive qualifying abx days"
-                     " and course not ended near discharge/death (excluded)"),
-            "n_hospitalizations": n_cx_win,
-        })
-        return pd.DataFrame(columns=["hospitalization_id", "blood_culture_dttm"]), steps
-
-    # Step 3: ≥4 consecutive antibiotic calendar days (≤1-day gap allowed)
-    cand_ids = set(candidates["hospitalization_id"])
-    abx_cands = (abx[abx["hospitalization_id"].isin(cand_ids)]
-                 [["hospitalization_id", "abx_date"]]
-                 .drop_duplicates()
-                 .merge(candidates[["hospitalization_id", "first_abx_date"]], on="hospitalization_id"))
-    abx_cands = abx_cands[abx_cands["abx_date"] >= abx_cands["first_abx_date"]].copy()
-    abx_cands["abx_date_dt"] = pd.to_datetime(abx_cands["abx_date"])
-    abx_cands = abx_cands.sort_values(["hospitalization_id", "abx_date_dt"])
-
-    abx_cands["prev_dt"] = (abx_cands.groupby("hospitalization_id")["abx_date_dt"]
-                                      .shift(1))
-    abx_cands["gap_days"] = (
-        (abx_cands["abx_date_dt"] - abx_cands["prev_dt"]).dt.days.fillna(1)
-    )
-    # gap > 2 means >1 calendar-day gap → break in consecutive run
-    abx_cands["new_run"] = (abx_cands["gap_days"] > 2).astype(int)
-    first_row = abx_cands.groupby("hospitalization_id").cumcount() == 0
-    abx_cands.loc[first_row, "new_run"] = 1
-    abx_cands["run_id"] = abx_cands.groupby("hospitalization_id")["new_run"].cumsum()
-
-    run_lengths = (abx_cands.groupby(["hospitalization_id", "run_id"])
-                             .size()
-                             .reset_index(name="run_len"))
-    max_run = (run_lengths.groupby("hospitalization_id")["run_len"]
-                          .max()
-                          .reset_index(name="max_run_days"))
-    last_abx = (abx_cands.groupby("hospitalization_id")["abx_date_dt"]
-                          .max()
-                          .reset_index(name="last_abx_dt"))
-
-    # Discharge/death date for early-termination criterion
-    discharge = mortality_df[["hospitalization_id", "discharge_dttm", "deathtime"]].copy()
-    discharge["end_dt"] = pd.to_datetime(discharge.apply(
-        lambda r: r["deathtime"] if pd.notna(r["deathtime"]) else r["discharge_dttm"],
-        axis=1,
-    ), utc=True).dt.tz_localize(None).dt.normalize()
-
-    rhee_check = (max_run
-                  .merge(last_abx, on="hospitalization_id")
-                  .merge(discharge[["hospitalization_id", "end_dt"]], on="hospitalization_id", how="left"))
-
-    rhee_check["days_before_end"] = (
-        (rhee_check["end_dt"] - rhee_check["last_abx_dt"]).dt.days
-    )
-    # Criterion: ≥4 consecutive days, OR course ends within 1 day of discharge/death
-    rhee_check["meets"] = (
-        (rhee_check["max_run_days"] >= 4) |
-        (rhee_check["days_before_end"].fillna(99) <= 1)
-    )
-
-    qualifying = set(rhee_check.loc[rhee_check["meets"], "hospitalization_id"])
-    result = candidates[candidates["hospitalization_id"].isin(qualifying)].copy()
-    steps.append({
-        "step": ("Rhee/CDC ASE: <4 consecutive qualifying abx days"
-                 " and course not ended near discharge/death (excluded)"),
-        "n_hospitalizations": n_cx_win - len(result),
-    })
-    return (
-        result[["hospitalization_id", "collect_dttm"]].rename(
-            columns={"collect_dttm": "blood_culture_dttm"}
-        ),
-        steps,
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -1160,7 +991,7 @@ def _assemble_cohort_df(
     icu_df: pd.DataFrame,
     mortality_df: pd.DataFrame,
 ) -> pd.DataFrame:
-    """Merge label_df (sepsis3 or rhee IDs) with NE times, ICU, and mortality;
+    """Merge label_df (sepsis3 or rhee_clifpy IDs) with NE times, ICU, and mortality;
     compute trajectory bounds and death_hour.
 
     label_df must have hospitalization_id as key; other columns are preserved.
@@ -1236,26 +1067,24 @@ def _assemble_cohort_df(
 # Phase A: Full cohort assembly
 # ---------------------------------------------------------------------------
 def build_cohort(clif_dir: Path, co: ClifOrchestrator) -> tuple:
-    """Identify Sepsis-3, Rhee (hand-coded), and Rhee-clifpy cohorts with t=0 at NE start.
+    """Identify Sepsis-3 and Rhee-clifpy cohorts with t=0 at NE start.
 
     Returns:
-        (cohort_s3, cohort_rhee, cohort_rhee_clifpy,
-         filter_s3, filter_rhee, filter_rhee_clifpy)
+        (cohort_s3, cohort_rhee_clifpy, filter_s3, filter_rhee_clifpy)
     """
     filter_s3          = []
-    filter_rhee        = []
     filter_rhee_clifpy = []
 
     plog.checkpoint("Step 0: total hospitalizations in CLIF site")
     hosp_all = pd.read_parquet(clif_dir / "clif_hospitalization.parquet")[["hospitalization_id"]]
     n_total = len(hosp_all)
-    for fl in [filter_s3, filter_rhee, filter_rhee_clifpy]:
+    for fl in [filter_s3, filter_rhee_clifpy]:
         fl.append({"step": "Total hospitalizations in CLIF site", "n_hospitalizations": n_total})
     print(f"  {n_total:,} total hospitalizations")
 
     plog.checkpoint(f"Step 1: all NE starts (>={MIN_NE_RECORDS} records, t=0 anchor)")
     ne_df = get_all_ne_starts(clif_dir)
-    for fl in [filter_s3, filter_rhee, filter_rhee_clifpy]:
+    for fl in [filter_s3, filter_rhee_clifpy]:
         fl.append({"step": f"NE started (>={MIN_NE_RECORDS} records)", "n_hospitalizations": len(ne_df)})
     print(f"  {len(ne_df):,} patients with NE")
 
@@ -1272,23 +1101,7 @@ def build_cohort(clif_dir: Path, co: ClifOrchestrator) -> tuple:
         print(f"    {_s['step']}: {_s['n_hospitalizations']:,}")
     print(f"  {n_s3_final:,} meet Sepsis-3 (CMS) criteria")
 
-    plog.checkpoint(f"Step 3b: Rhee/CDC ASE (hand-coded), blood culture within +/-{NE_WINDOW_HOURS} h of NE start")
-    print("         [blood culture + ≥4 consecutive antibiotic days + lactate >= 2 mmol/L]")
-    rhee_df, rhee_steps = identify_rhee_cohort(
-        clif_dir, ne_df, mortality, window_hours=NE_WINDOW_HOURS
-    )
-    filter_rhee.extend(rhee_steps)
-    filter_rhee.append({
-        "step": ("Rhee/CDC ASE: blood culture within ±"
-                 f"{NE_WINDOW_HOURS} h of NE start + ≥4 consecutive abx days"),
-        "n_hospitalizations": len(rhee_df),
-    })
-    print("  Sub-steps (Rhee):")
-    for _s in rhee_steps:
-        print(f"    {_s['step']}: {_s['n_hospitalizations']:,}")
-    print(f"  {len(rhee_df):,} meet Rhee/CDC ASE blood-culture + abx criteria")
-
-    plog.checkpoint(f"Step 3c: Rhee/CDC ASE (clifpy compute_ase), +/-{NE_WINDOW_HOURS} h NE window")
+    plog.checkpoint(f"Step 3b: Rhee/CDC ASE (clifpy compute_ase), +/-{NE_WINDOW_HOURS} h NE window")
     print("         [blood culture + QAD + organ dysfunction incl. lactate >= 2; RIT applied]")
     print("         [ASE episodes restricted to those with NE start within the window]")
     rhee_clifpy_df, clifpy_steps = identify_rhee_clifpy_cohort(
@@ -1302,7 +1115,6 @@ def build_cohort(clif_dir: Path, co: ClifOrchestrator) -> tuple:
           f"(clifpy, ±{NE_WINDOW_HOURS} h window)")
 
     union_ids = (set(sepsis3_df["hospitalization_id"]) |
-                 set(rhee_df["hospitalization_id"]) |
                  set(rhee_clifpy_df["hospitalization_id"]))
     ne_union = ne_df[ne_df["hospitalization_id"].isin(union_ids)].copy()
     print(f"\n  Union: {len(ne_union):,} unique patients in any cohort")
@@ -1313,19 +1125,15 @@ def build_cohort(clif_dir: Path, co: ClifOrchestrator) -> tuple:
     plog.checkpoint("Step 5: assembling cohort DataFrames with trajectory bounds")
     sepsis3_df = sepsis3_df.copy()
     sepsis3_df["infection_dttm"] = sepsis3_df["presumed_infection_dttm"]
-    rhee_df = rhee_df.copy()
-    rhee_df["infection_dttm"] = rhee_df["blood_culture_dttm"]
     rhee_clifpy_df = rhee_clifpy_df.copy()
     rhee_clifpy_df["infection_dttm"] = rhee_clifpy_df["blood_culture_dttm"]
     cohort_s3          = _assemble_cohort_df(sepsis3_df,    ne_union, icu, mortality)
-    cohort_rhee        = _assemble_cohort_df(rhee_df,       ne_union, icu, mortality)
     cohort_rhee_clifpy = _assemble_cohort_df(rhee_clifpy_df, ne_union, icu, mortality)
 
     plog.checkpoint("Step 6: SOFA at NE start (union cohort via clifpy)")
     sofa_df = compute_sofa_at_ne_start(ne_union, co)
     sofa_map = sofa_df.set_index("hospitalization_id")["sepsis_onset_sofa"]
     cohort_s3["sepsis_onset_sofa"]          = cohort_s3["stay_id"].map(sofa_map)
-    cohort_rhee["sepsis_onset_sofa"]        = cohort_rhee["stay_id"].map(sofa_map)
     cohort_rhee_clifpy["sepsis_onset_sofa"] = cohort_rhee_clifpy["stay_id"].map(sofa_map)
 
     plog.checkpoint("Step 7: initial lactate within +/-24 h of NE start")
@@ -1335,7 +1143,7 @@ def build_cohort(clif_dir: Path, co: ClifOrchestrator) -> tuple:
     _lac_t_s3 = sepsis3_df.set_index("hospitalization_id")["initial_lactate_dttm"]
     cohort_s3["initial_lactate_dttm"] = cohort_s3["stay_id"].map(_lac_t_s3)
 
-    # Shared lactate computation for Rhee and Rhee-clifpy
+    # Lactate computation for Rhee-clifpy
     labs = pd.read_parquet(clif_dir / "clif_labs.parquet")
     lac_df = labs[labs["lab_category"] == "lactate"][
         ["hospitalization_id", "lab_result_dttm", "lab_value_numeric"]
@@ -1362,19 +1170,6 @@ def build_cohort(clif_dir: Path, co: ClifOrchestrator) -> tuple:
                                  "lab_result_dttm": "initial_lactate_dttm",
                                  "hospitalization_id": "stay_id"}))
 
-    # Rhee (hand-coded): apply lactate >= LACTATE_THRESHOLD filter
-    rhee_lac = _compute_first_lactate(cohort_rhee)
-    cohort_rhee = cohort_rhee.merge(rhee_lac, on="stay_id", how="left")
-    n_before = len(cohort_rhee)
-    cohort_rhee = cohort_rhee[cohort_rhee["initial_lactate"] >= LACTATE_THRESHOLD].copy()
-    n_excl_lac = n_before - len(cohort_rhee)
-    filter_rhee.append({
-        "step": f"Lactate < {LACTATE_THRESHOLD} or missing (within ±24 h of NE start) (excluded)",
-        "n_hospitalizations": n_excl_lac,
-    })
-    print(f"  Rhee: {len(cohort_rhee):,} after lactate >= {LACTATE_THRESHOLD} filter "
-          f"({n_excl_lac:,} excluded)")
-
     # Rhee-clifpy: lactate for reporting only, no filter (compute_ase handles internally)
     clifpy_lac = _compute_first_lactate(cohort_rhee_clifpy)
     cohort_rhee_clifpy = cohort_rhee_clifpy.merge(clifpy_lac, on="stay_id", how="left")
@@ -1390,7 +1185,7 @@ def build_cohort(clif_dir: Path, co: ClifOrchestrator) -> tuple:
     # infection anchor for Sepsis-3, itself within +/-24 h of NE), so this is a FLOOR on how long
     # shock preceded NE, not the true duration. A patient whose lactate rose three days earlier is
     # recorded at the window edge.
-    for _c in (cohort_s3, cohort_rhee, cohort_rhee_clifpy):
+    for _c in (cohort_s3, cohort_rhee_clifpy):
         if "initial_lactate_dttm" in _c.columns:
             _lac = to_naive_utc(pd.to_datetime(_c["initial_lactate_dttm"], utc=True, errors="coerce"))
             _ne0 = to_naive_utc(pd.to_datetime(_c["first_norepi_time"], utc=True, errors="coerce"))
@@ -1402,11 +1197,9 @@ def build_cohort(clif_dir: Path, co: ClifOrchestrator) -> tuple:
     plog.checkpoint("Step 8: demographics, weight, vasopressin pre-trajectory, location, CCI, "
           "CVC, comorbidities...")
     all_stay_ids = (set(cohort_s3["stay_id"]) |
-                    set(cohort_rhee["stay_id"]) |
                     set(cohort_rhee_clifpy["stay_id"]))
     union_for_shared = (pd.concat([
         cohort_s3[["stay_id", "trajectory_start", "trajectory_end"]],
-        cohort_rhee[["stay_id", "trajectory_start", "trajectory_end"]],
         cohort_rhee_clifpy[["stay_id", "trajectory_start", "trajectory_end"]],
     ]).drop_duplicates(subset=["stay_id"]))
 
@@ -1423,12 +1216,6 @@ def build_cohort(clif_dir: Path, co: ClifOrchestrator) -> tuple:
     cohort_s3          = cohort_s3.merge(cci_df,      on="stay_id", how="left")
     cohort_s3          = cohort_s3.merge(cvc_df,      on="stay_id", how="left")
     cohort_s3          = cohort_s3.merge(comorbid_df, on="stay_id", how="left")
-    cohort_rhee        = cohort_rhee.merge(demo,        on="stay_id", how="left")
-    cohort_rhee        = cohort_rhee.merge(weight_df,   on="stay_id", how="left")
-    cohort_rhee        = cohort_rhee.merge(vaso_pre,    on="stay_id", how="left")
-    cohort_rhee        = cohort_rhee.merge(cci_df,      on="stay_id", how="left")
-    cohort_rhee        = cohort_rhee.merge(cvc_df,      on="stay_id", how="left")
-    cohort_rhee        = cohort_rhee.merge(comorbid_df, on="stay_id", how="left")
     cohort_rhee_clifpy = cohort_rhee_clifpy.merge(demo,        on="stay_id", how="left")
     cohort_rhee_clifpy = cohort_rhee_clifpy.merge(weight_df,   on="stay_id", how="left")
     cohort_rhee_clifpy = cohort_rhee_clifpy.merge(vaso_pre,    on="stay_id", how="left")
@@ -1438,7 +1225,7 @@ def build_cohort(clif_dir: Path, co: ClifOrchestrator) -> tuple:
 
     # All binary flags: fill NaN (patients not in procedures/diagnosis tables) → 0
     _comorbid_cols = list(_COMORBIDITY_DEFS.keys()) + ["comorbid_liver_nocirrh"]
-    for _c in [cohort_s3, cohort_rhee, cohort_rhee_clifpy]:
+    for _c in [cohort_s3, cohort_rhee_clifpy]:
         _c["vaso_before_traj"]  = _c["vaso_before_traj"].fillna(0).astype(int)
         _c["vaso_before_ne"]    = _c["vaso_before_ne"].fillna(0).astype(int)
         _c["cvc_during_hosp"]   = _c["cvc_during_hosp"].fillna(0).astype(int)
@@ -1455,7 +1242,6 @@ def build_cohort(clif_dir: Path, co: ClifOrchestrator) -> tuple:
 
     plog.checkpoint("Step 9: vasopressin before trajectory start (logging only, exclusion disabled)")
     for fl, cohort in [(filter_s3, cohort_s3),
-                       (filter_rhee, cohort_rhee),
                        (filter_rhee_clifpy, cohort_rhee_clifpy)]:
         n_vaso = int((cohort["vaso_before_traj"] == 1).sum())
         fl.append({"step": "NOTE: Vasopressin in 24 h before trajectory start (retained — prior-vaso group)",
@@ -1465,27 +1251,23 @@ def build_cohort(clif_dir: Path, co: ClifOrchestrator) -> tuple:
                    "n_hospitalizations": n_vaso_any})
 
     # cohort_s3 = cohort_s3[cohort_s3["vaso_before_traj"] == 0].copy()
-    # cohort_rhee = cohort_rhee[cohort_rhee["vaso_before_traj"] == 0].copy()
     # cohort_rhee_clifpy = cohort_rhee_clifpy[cohort_rhee_clifpy["vaso_before_traj"] == 0].copy()
 
     plog.checkpoint("Step 10: location at t=0 (ADT row active at NE start)")
     union_for_loc = (pd.concat([
         cohort_s3[["stay_id", "first_norepi_time"]],
-        cohort_rhee[["stay_id", "first_norepi_time"]],
         cohort_rhee_clifpy[["stay_id", "first_norepi_time"]],
     ]).drop_duplicates(subset=["stay_id"]))
     loc_t0 = get_location_at_t0(clif_dir, union_for_loc)
 
-    for _c in [cohort_s3, cohort_rhee, cohort_rhee_clifpy]:
+    for _c in [cohort_s3, cohort_rhee_clifpy]:
         _c.drop(columns=_LOC_T0_OPTIONAL_COLS, inplace=True, errors="ignore")
     cohort_s3          = cohort_s3.merge(loc_t0,          on="stay_id", how="left")
-    cohort_rhee        = cohort_rhee.merge(loc_t0,        on="stay_id", how="left")
     cohort_rhee_clifpy = cohort_rhee_clifpy.merge(loc_t0, on="stay_id", how="left")
 
     plog.checkpoint("Step 11: excluding patients in OR / procedural areas at NE start")
     _OR_CATS = frozenset({"or", "procedure_room", "procedural", "pacu", "operating_room"})
     for _lbl, _fl, _c in [("Sepsis-3",    filter_s3,          cohort_s3),
-                           ("Rhee",        filter_rhee,        cohort_rhee),
                            ("Rhee-clifpy", filter_rhee_clifpy, cohort_rhee_clifpy)]:
         _loc = _c["location_category"].fillna("").str.lower().str.strip()
         _n   = int(_loc.isin(_OR_CATS).sum())
@@ -1495,38 +1277,30 @@ def build_cohort(clif_dir: Path, co: ClifOrchestrator) -> tuple:
     cohort_s3          = cohort_s3[
         ~cohort_s3["location_category"].fillna("").str.lower().str.strip().isin(_OR_CATS)
     ].copy()
-    cohort_rhee        = cohort_rhee[
-        ~cohort_rhee["location_category"].fillna("").str.lower().str.strip().isin(_OR_CATS)
-    ].copy()
     cohort_rhee_clifpy = cohort_rhee_clifpy[
         ~cohort_rhee_clifpy["location_category"].fillna("").str.lower().str.strip().isin(_OR_CATS)
     ].copy()
 
     filter_s3.append({"step": "Final Sepsis-3 cohort",    "n_hospitalizations": len(cohort_s3)})
-    filter_rhee.append({"step": "Final Rhee cohort",       "n_hospitalizations": len(cohort_rhee)})
     filter_rhee_clifpy.append({"step": "Final Rhee-clifpy cohort",
                                 "n_hospitalizations": len(cohort_rhee_clifpy)})
     print(f"  Sepsis-3 final: {len(cohort_s3):,} | "
-          f"Rhee final: {len(cohort_rhee):,} | "
           f"Rhee-clifpy final: {len(cohort_rhee_clifpy):,}")
 
     plog.checkpoint("Step 11b: location at trajectory end (death / ICU discharge / 120-h cap)")
     union_for_loc_end = (pd.concat([
         cohort_s3[["stay_id", "trajectory_end"]],
-        cohort_rhee[["stay_id", "trajectory_end"]],
         cohort_rhee_clifpy[["stay_id", "trajectory_end"]],
     ]).drop_duplicates(subset=["stay_id"]))
     loc_end = get_location_at_end(clif_dir, union_for_loc_end)
     cohort_s3          = cohort_s3.merge(loc_end,          on="stay_id", how="left")
-    cohort_rhee        = cohort_rhee.merge(loc_end,        on="stay_id", how="left")
     cohort_rhee_clifpy = cohort_rhee_clifpy.merge(loc_end, on="stay_id", how="left")
     for lbl, c in [("Sepsis-3", cohort_s3),
-                   ("Rhee", cohort_rhee),
                    ("Rhee-clifpy", cohort_rhee_clifpy)]:
         n_end = int(c["location_category_end"].notna().sum())
         print(f"  {lbl}: end location resolved for {n_end:,} / {len(c):,} patients")
 
-    return cohort_s3, cohort_rhee, cohort_rhee_clifpy, filter_s3, filter_rhee, filter_rhee_clifpy
+    return cohort_s3, cohort_rhee_clifpy, filter_s3, filter_rhee_clifpy
 
 
 # ---------------------------------------------------------------------------
@@ -2612,24 +2386,22 @@ def main():
     print("=" * 60)
     print("PHASE A: COHORT IDENTIFICATION")
     print("=" * 60)
-    plog.configure("01-A", total=15)
-    (cohort_s3, cohort_rhee, cohort_rhee_clifpy,
-     filter_s3, filter_rhee, filter_rhee_clifpy) = build_cohort(CLIF_DIR, co)
+    plog.configure("01-A", total=14)
+    (cohort_s3, cohort_rhee_clifpy,
+     filter_s3, filter_rhee_clifpy) = build_cohort(CLIF_DIR, co)
 
     print(f"\nSepsis-3 cohort:    {len(cohort_s3):,} patients  "
           f"(mortality {cohort_s3['hospital_death'].mean():.1%})")
-    print(f"Rhee cohort:        {len(cohort_rhee):,} patients  "
-          f"(mortality {cohort_rhee['hospital_death'].mean():.1%})")
     print(f"Rhee-clifpy cohort: {len(cohort_rhee_clifpy):,} patients  "
           f"(mortality {cohort_rhee_clifpy['hospital_death'].mean():.1%})")
 
     print("\n" + "=" * 60)
-    print("PHASE B: FEATURE EXTRACTION (union of all three cohorts)")
+    print("PHASE B: FEATURE EXTRACTION (union of both cohorts)")
     print("=" * 60)
     plog.configure("01-B", total=18)
 
     # Union cohort for features: one row per stay_id (prefer Sepsis-3 row where duplicated)
-    union_cohort = (pd.concat([cohort_s3, cohort_rhee, cohort_rhee_clifpy])
+    union_cohort = (pd.concat([cohort_s3, cohort_rhee_clifpy])
                     .drop_duplicates(subset=["stay_id"])
                     .reset_index(drop=True))
 
@@ -2647,10 +2419,9 @@ def main():
     no_ne_ids = set(ne_at_t0[ne_at_t0 == 0].index)
     if no_ne_ids:
         n_s3  = int(cohort_s3["stay_id"].isin(no_ne_ids).sum())
-        n_rh  = int(cohort_rhee["stay_id"].isin(no_ne_ids).sum())
         n_rc  = int(cohort_rhee_clifpy["stay_id"].isin(no_ne_ids).sum())
         print(
-            f"  Affected per cohort — Sepsis-3: {n_s3}, Rhee: {n_rh}, "
+            f"  Affected per cohort — Sepsis-3: {n_s3}, "
             f"Rhee-clifpy: {n_rc} (all retained)."
         )
 
@@ -2658,7 +2429,6 @@ def main():
     # (must happen after NE=0 validation so the counts match the saved parquet files)
     for fl, label, cohort in [
         (filter_s3,          "Final Sepsis-3 cohort",    cohort_s3),
-        (filter_rhee,        "Final Rhee cohort",        cohort_rhee),
         (filter_rhee_clifpy, "Final Rhee-clifpy cohort", cohort_rhee_clifpy),
     ]:
         for row in fl:
@@ -2668,9 +2438,6 @@ def main():
 
     pd.DataFrame(filter_s3).to_csv(
         PATIENT_LEVEL_DIR / "cohort_filter_counts_sepsis3.csv", index=False
-    )
-    pd.DataFrame(filter_rhee).to_csv(
-        PATIENT_LEVEL_DIR / "cohort_filter_counts_rhee.csv", index=False
     )
     pd.DataFrame(filter_rhee_clifpy).to_csv(
         PATIENT_LEVEL_DIR / "cohort_filter_counts_rhee_clifpy.csv", index=False
@@ -2687,13 +2454,11 @@ def main():
 
     plog.checkpoint("Writing cohort and feature parquet files")
     _save_cohort(cohort_s3,          PATIENT_LEVEL_DIR / "cohort_sepsis3.parquet")
-    _save_cohort(cohort_rhee,        PATIENT_LEVEL_DIR / "cohort_rhee.parquet")
     _save_cohort(cohort_rhee_clifpy, PATIENT_LEVEL_DIR / "cohort_rhee_clifpy.parquet")
     features.to_parquet(PATIENT_LEVEL_DIR / "features.parquet", index=False)
 
     print(f"\nOutputs written to {PATIENT_LEVEL_DIR}/")
     print("  cohort_sepsis3.parquet")
-    print("  cohort_rhee.parquet")
     print("  cohort_rhee_clifpy.parquet")
     print("  features.parquet  (union — filter to cohort IDs in downstream scripts)")
     print("  ne_zero_at_t0_diagnostic.csv")
