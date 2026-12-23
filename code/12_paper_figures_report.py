@@ -469,8 +469,9 @@ def section1_html() -> str:
                 "(2) organ dysfunction (SOFA score ≥2); "
                 "(3) circulatory failure (serum lactate >2 mmol/L within ±24 h); and "
                 "(4) vasopressor initiation (norepinephrine, ≥2 records per hospitalization). "
-                "Patients with vasopressin administration in the 24 hours before norepinephrine "
-                "start were excluded. Numbers represent unique patient-encounters at each step."
+                "Patients on vasopressin in the first hour of norepinephrine (including those "
+                "started on it before norepinephrine) were excluded from the analysis cohort. "
+                "Numbers represent unique patient-encounters at each step."
             ),
             abbrevs=[
                 ("SOFA", "Sequential Organ Failure Assessment"),
