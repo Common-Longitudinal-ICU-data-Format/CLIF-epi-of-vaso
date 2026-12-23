@@ -118,13 +118,18 @@ def set_config_site(site: str, dry_run: bool) -> None:
     CONFIG_PATH.write_text(text, encoding="utf-8")
 
 
-def run(cmd: list[str], dry_run: bool) -> None:
+def run(cmd: list[str], dry_run: bool, failures: list[str] | None = None) -> None:
+    """Run one step. With `failures`, a failed step is recorded there and the run goes on."""
     log("$ " + " ".join(cmd))
     if dry_run:
         return
     result = subprocess.run(cmd, cwd=ROOT)
     if result.returncode != 0:
-        raise SystemExit(f"[run_pipeline] Command failed (exit {result.returncode}): {' '.join(cmd)}")
+        msg = f"Command failed (exit {result.returncode}): {' '.join(cmd)}"
+        if failures is None:
+            raise SystemExit(f"[run_pipeline] {msg}")
+        log(msg)
+        failures.append(" ".join([Path(cmd[3]).name] + cmd[4:]))
 
 
 def main() -> None:
@@ -179,6 +184,9 @@ def main() -> None:
         raise SystemExit("ERROR: config/config.py not found. Copy config/config.example.py first.")
 
     extracted: set[str] = set()
+    # 02/04/05 for one cohort/arm do not depend on each other, so one failing must not stop the
+    # rest; 01 still stops the run, since everything after it reads its output.
+    failures: list[str] = []
     try:
         for site in args.sites:
             log(f"===== SITE: {site} =====")
@@ -212,7 +220,7 @@ def main() -> None:
                     for cohort in cohorts_to_run:
                         run(["uv", "run", "python", str(CODE_DIR / script),
                              "--site", site, "--cohort", cohort,
-                             "--window", window], args.dry_run)
+                             "--window", window], args.dry_run, failures)
 
                 if "05" in steps:
                     # One call per arm. 05 can loop the arms itself (--model both), but each
@@ -221,8 +229,11 @@ def main() -> None:
                     for model in args.models:
                         run(["uv", "run", "python", str(CODE_DIR / VARIATION_SCRIPT),
                              "--site", site, "--cohort", "both",
-                             "--window", window, "--model", model], args.dry_run)
+                             "--window", window, "--model", model], args.dry_run, failures)
 
+        if failures:
+            log(f"{len(failures)} step(s) FAILED:\n  " + "\n  ".join(failures))
+            raise SystemExit(1)
         log("All sites complete.")
     finally:
         clif_sites_ran = any(s in CLIF_SITE_PATHS for s in args.sites)

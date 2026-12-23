@@ -76,6 +76,7 @@ _cli_args, _passthrough_args = _parser.parse_known_args()
 
 if _cli_args.cohort == "both":
     import subprocess
+    _failed = []
     for _c in ("sepsis3", "rhee", "rhee_clifpy"):
         _cmd = [sys.executable, __file__, "--cohort", _c]
         if _cli_args.site:
@@ -85,7 +86,11 @@ if _cli_args.cohort == "both":
         print(f"[02_site_summary] $ {' '.join(_cmd)}", flush=True)
         _result = subprocess.run(_cmd)
         if _result.returncode != 0:
-            raise SystemExit(_result.returncode)
+            _failed.append(_c)
+    # One cohort failing must not stop the others, nor look like a clean run.
+    if _failed:
+        print(f"\n[02_site_summary] {len(_failed)} cohort(s) FAILED: {', '.join(_failed)}")
+        raise SystemExit(1)
     raise SystemExit(0)
 
 _cfg = _load_site_config()
@@ -1356,6 +1361,15 @@ def main():
             f"ERROR: 02 needs 01's output for {SITE_NAME}. Run 01_clif_extract.py (or "
             f"01b_mimic_extract.py) first, then check OUTPUT_ROOT / SITE_NAME in config/config.py."
         )
+    # Delete this step's previous outputs, so a crash below cannot leave them to be read as this
+    # run's. Only 02's own files (add new ones here): 04 (epi_analysis/, plots/, definitions.json)
+    # and 05 (models/) share this folder. After the input check, so a machine without this site's
+    # patient-level data (e.g. one holding the site's received upload) never deletes anything.
+    for _pat in ("README.md", "baseline_table1.csv", f"cohort_filter_counts_{COHORT_NAME}.csv",
+                 "cohort_tables.json", "feature_at_initiation*.csv",
+                 "initiation_profile_by_icu.csv", "secular_trend_by_year.csv", "split_counts.csv"):
+        for _f in OUTPUT_DIR.glob(_pat):
+            _f.unlink()
 
     plog.checkpoint("Reading patient-level data (all years)")
     coh_all_years, feat_all_years = read_raw()

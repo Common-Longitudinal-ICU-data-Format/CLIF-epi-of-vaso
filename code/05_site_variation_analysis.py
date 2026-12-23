@@ -67,6 +67,7 @@ Usage:
 import argparse
 import importlib.util
 import json
+import shutil
 import sys
 import warnings
 from pathlib import Path
@@ -2219,6 +2220,10 @@ def run_for_cohort(cohort_label: str):
     cohort_dir = (OUTPUT_ROOT / "output" / f"upload_to_box_{SITE_NAME}"
                   / _av.cohort_dir_name(cohort_label, WINDOW))
     out = _av.model_dir(cohort_dir, MODEL_ARM)
+    # Delete this arm's previous outputs, so a crash below cannot leave them to be pooled as this
+    # run's. models/<arm>/ is 05's alone; the other arm's folder and 02/04's files are untouched.
+    if out.exists():
+        shutil.rmtree(out)
     out.mkdir(parents=True, exist_ok=True)
     plots = out / "plots"                     # all figures in one folder (CSV/JSON stay in out)
     plots.mkdir(parents=True, exist_ok=True)
