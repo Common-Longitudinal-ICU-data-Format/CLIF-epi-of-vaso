@@ -56,6 +56,7 @@ Outputs: output/upload_to_box_<SITE>/<cohort>[_allyears]/models/<base|lactate>/
     site_variation_packet_<cohort>_<SITE>.json
     coefficient_table_<cohort>_<SITE>.csv
     ward_intercepts_<cohort>_<SITE>.csv           (ICU-type effective intercepts)
+    missingness_before_drop_<cohort>_<SITE>.csv   (what the complete-case drop removes, per covariate)
     ward_intercepts / approach2_* / location_transition_* / transition_outcome_* PNGs
 
 Usage:
@@ -684,7 +685,13 @@ _LAGGED_COLS = ["nee"]
 OUTCOME_NAME = "vaso_start_hazard"
 
 
-def _prep_person_hours(cohort: pd.DataFrame, features: pd.DataFrame, hazard: bool = True) -> pd.DataFrame:
+def _complete_case_cols() -> list:
+    """Covariates an hour must have to enter the model (the complete-case drop)."""
+    return ["nee", "age", "rrt", "device_category"] + _LOCF_COLS
+
+
+def _prep_person_hours(cohort: pd.DataFrame, features: pd.DataFrame, hazard: bool = True,
+                       complete_case: bool = True) -> pd.DataFrame:
     """Person-hours for the initiation-hazard GLM.
 
     1. vaso_on / vaso_start / at-risk flags are computed on the FULL hourly grid, before any row is lagged or
@@ -692,6 +699,7 @@ def _prep_person_hours(cohort: pd.DataFrame, features: pd.DataFrame, hazard: boo
     2. NEE is replaced by its value in the previous hour (0 at the first hour).
     3. With hazard=True (default) only at-risk hours are kept (hours up to and including the first
        vasopressin hour) and the outcome column `vaso_on` is set to vaso_start.
+    4. With complete_case=True (default) hours missing any of _complete_case_cols() are dropped.
     """
     cols = (["stay_id", "time_hour", "vaso_dose", "nee", "rrt", "device_category"]
             + _LOCF_COLS)
@@ -732,10 +740,36 @@ def _prep_person_hours(cohort: pd.DataFrame, features: pd.DataFrame, hazard: boo
         ph = ph.merge(cohort[["stay_id", "hospital_type"]], on="stay_id", how="left")
         ph["hospital_type"] = ph["hospital_type"].fillna("unknown")
 
-    ph = ph.dropna(subset=["nee", "age", "rrt", "device_category"] + _LOCF_COLS).copy()
+    if complete_case:
+        ph = ph.dropna(subset=_complete_case_cols()).copy()
     if hazard:
         ph = _filter_ph_for_outcome(ph, "start")
     return ph
+
+
+def _missingness_before_drop(ph_all: pd.DataFrame, ph: pd.DataFrame) -> pd.DataFrame:
+    """What the complete-case drop costs, on the at-risk hours.
+
+    One row per covariate: hours missing it, patients with >= 1 such hour, initiation hours among
+    them, and patients missing it in every hour (lost by that covariate alone). The 'any' row is
+    the drop itself, so model = cohort - any (hours, initiators; patients via n_patients_lost).
+    Counts 1-10 are written as "<11".
+    """
+    def _n(v):
+        return "<11" if 0 < v < 11 else int(v)
+
+    def _row(name, df, lost=None):
+        r = {"covariate": name, "n_hours": _n(len(df)), "n_patients": _n(df["stay_id"].nunique()),
+             "n_initiators": _n(df["vaso_on"].sum())}
+        return r if lost is None else {**r, "n_patients_lost": _n(lost)}
+
+    cols = _complete_case_cols()
+    rows = [_row("cohort (before drop)", ph_all)]
+    for c in cols + ["any"]:
+        miss = ph_all[cols].isna().any(axis=1) if c == "any" else ph_all[c].isna()
+        rows.append(_row(c, ph_all[miss], miss.groupby(ph_all["stay_id"]).all().sum()))
+    rows.append(_row("model (after drop)", ph))
+    return pd.DataFrame(rows, dtype=object)       # object: ints stay ints next to "<11" and blanks
 
 
 # ── Shared design matrix (per-site refits and the pooled cross-site GLM) ─────
@@ -2238,10 +2272,18 @@ def run_for_cohort(cohort_label: str):
 
     # ── The one site GLM ──────────────────────────────────────────────────
     plog.checkpoint("Building person-hours (one row per patient-hour at risk)")
-    ph = _prep_person_hours(site_cohort, site_features)
+    ph_all = _prep_person_hours(site_cohort, site_features, complete_case=False)
+    ph = ph_all.dropna(subset=_complete_case_cols()).copy()
     print(f"  person-hours after prep: {ph.shape}")
+    # Written before the empty check so a site that loses every hour still uploads the reason.
+    miss_name = f"missingness_before_drop_{cohort_label}_{SITE_NAME}.csv"
+    _missingness_before_drop(ph_all, ph).to_csv(out / miss_name, index=False)
+    print(f"  Saved: {miss_name}")
     if ph.empty:
-        print("  No complete person-hours — skipping."); return
+        _all_missing = [c for c in _complete_case_cols() if ph_all[c].isna().all()]
+        raise RuntimeError(
+            f"no complete person-hours for {cohort_label}: every at-risk hour is missing at least one "
+            f"covariate (missing in every hour: {', '.join(_all_missing) or 'none'}). See {miss_name}.")
     plog.checkpoint(f"[{SITE_NAME}] Fitting the site discrete-time hazard GLM (cloglog link)")
     model_glm = fit_site_logistic(ph, cohort_label, SITE_NAME)
     print(f"  n={model_glm['n_patients']:,}  vaso_on={model_glm['n_vaso_on']:,}  "
