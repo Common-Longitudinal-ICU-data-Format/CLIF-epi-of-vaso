@@ -539,7 +539,8 @@ def write_baseline_table1(coh):
             rows.extend(_cat_rows(col, col, groups_df, group_n))
 
     out = OUTPUT_DIR / "baseline_table1.csv"
-    pd.DataFrame(rows).to_csv(out, index=False)
+    sc.suppress(pd.DataFrame(rows), [f"{g}_n_missing" for g in ("vaso", "no_vaso", "overall")]).to_csv(
+        out, index=False)
     print(f"  Wrote   {out.name}")
 
 
@@ -599,7 +600,7 @@ def _feature_stats_row(arr: pd.Series, n_total: int, extra: dict | None = None) 
     n      = len(arr)
     n_miss = n_total - n
     row = dict(extra or {})
-    row.update({"n": _n_str(n), "n_missing": n_miss})
+    row.update({"n": _n_str(n), "n_missing": None if sc.is_small(n_miss) else n_miss})
     if n >= SUPPRESS_K:
         row.update({
             "mean":   _r(arr.mean()),   "sd":     _r(arr.std()),

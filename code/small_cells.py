@@ -9,7 +9,8 @@ is left empty (NaN in a CSV, null in JSON), which the coordinating scripts alrea
 they pool. Ages are top-coded at AGE_TOPCODE before any summary.
 """
 
-import numpy as np
+import numbers
+
 import pandas as pd
 
 MIN_CELL = 11      # smallest count that may be shown
@@ -42,7 +43,7 @@ def suppress_json(obj, keys=("n", "pos", "n1", "n2")):
     if not isinstance(obj, dict):
         return obj
     small = {k for k in keys
-             if isinstance(obj.get(k), (int, float)) and not isinstance(obj.get(k), bool)
+             if isinstance(obj.get(k), numbers.Real) and not isinstance(obj.get(k), bool)
              and is_small(obj[k])}
     if small and not any(isinstance(v, (dict, list)) for v in obj.values()):
         return None

@@ -2395,7 +2395,7 @@ def run_for_cohort(cohort_label: str):
     }
     pkt_path = out / _av.packet_name(cohort_label, SITE_NAME)
     with open(pkt_path, "w", encoding="utf-8") as fout:
-        json.dump(packet, fout, indent=2)
+        json.dump(sc.suppress_json(packet, keys=("n_vaso_on",)), fout, indent=2)
 
     export_coefficient_table(model).to_csv(out / f"coefficient_table_{cohort_label}_{SITE_NAME}.csv", index=False)
     if struct.get("ward_effective_intercepts"):

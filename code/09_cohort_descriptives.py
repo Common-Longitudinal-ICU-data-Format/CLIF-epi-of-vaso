@@ -310,7 +310,9 @@ def timing_table(cohort: str, sites: list, pooled_label: str) -> pd.DataFrame:
         t["site"] = s
         frames.append(t)
         if c is not None and (c["drug"] == "VASO").any():
-            vaso_n[s] = int(c.loc[c["drug"] == "VASO", "n_any_use"].iloc[0])
+            _nv = c.loc[c["drug"] == "VASO", "n_any_use"].iloc[0]
+            if pd.notna(_nv):                       # blank = the site suppressed a count of 1-10
+                vaso_n[s] = int(_nv)
     if not frames:
         return pd.DataFrame()
     df = pd.concat(frames, ignore_index=True)
