@@ -55,6 +55,7 @@ if str(Path(__file__).parent) not in sys.path:
 import year_window as _yw
 import analysis_variants as _av
 import pipeline_log as plog
+import small_cells as sc
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
@@ -250,8 +251,11 @@ COHORT_DIR = _av.cohort_dir_name(COHORT_NAME, WINDOW)
 
 OUT_DIR  = OUTPUT_ROOT / "output" / f"upload_to_box_{SITE_NAME}" / COHORT_DIR / "epi_analysis"
 PLOT_DIR = OUT_DIR.parent / "plots"          # all figures for this site/cohort
+# Figures with one point per patient stay on site (patient-level folder), never in the upload.
+LOCAL_PLOT_DIR = PATIENT_LEVEL_DIR / "plots" / COHORT_DIR
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 PLOT_DIR.mkdir(parents=True, exist_ok=True)
+LOCAL_PLOT_DIR.mkdir(parents=True, exist_ok=True)
 
 SITE_LOWER = SITE_NAME.lower()
 
@@ -528,11 +532,12 @@ print(f"  {len(ever_vaso_ids):,} ever-vaso ({len(ever_vaso_ids)/len(cohort):.1%}
 _nv = pat[pat["ever_vaso"] == 0]
 _nv_n    = len(_nv)
 _nv_died = int(_nv["hospital_death"].sum()) if "hospital_death" in _nv.columns else 0
-pd.DataFrame([{
+sc.suppress(pd.DataFrame([{
     "n_never_vaso": _nv_n,
     "n_died":       _nv_died,
     "n_survived":   _nv_n - _nv_died,
-}]).to_csv(OUT_DIR / "never_vaso_mortality.csv", index=False)
+}]), ["n_never_vaso", "n_died", "n_survived"],      # died + survived = n: blank both together
+    derived=["n_died", "n_survived"]).to_csv(OUT_DIR / "never_vaso_mortality.csv", index=False)
 print(f"  Saved never_vaso_mortality.csv "
       f"({_nv_n:,} never-vaso: {_nv_n - _nv_died:,} survived, {_nv_died:,} died)")
 
@@ -677,7 +682,7 @@ for var, label in _tbl_vars_cont.items():
             row[lbl] = "—"
     _tbl_rows_05.append(row)
 
-_SUPPRESS_K_05 = 11
+_SUPPRESS_K_05 = sc.MIN_CELL
 for var, label in _tbl_vars_bin.items():
     row = {"Variable": label}
     for lbl, gdf in _grp_dfs_05.items():
@@ -889,6 +894,8 @@ if _has_timing:
     ]:
         _sub_g = pat[pat["vaso_group"].isin(_grp_codes)]
         _n_total_g = len(_sub_g)
+        if sc.is_small(_n_total_g):
+            continue
         for _evt_col, _evt_label in [("_h_ne_inf", "ne_start"), ("_h_vaso_inf", "vaso_start")]:
             _vals_g = _sub_g[_evt_col].dropna()
             _vals_g = _vals_g[_vals_g.between(-72, 168)]
@@ -902,7 +909,8 @@ if _has_timing:
                     "count":          int(_cnt),
                     "n_patients":     _n_total_g,
                 })
-    pd.DataFrame(_timing_rows).to_csv(OUT_DIR / "timing_infection_hist.csv", index=False)
+    sc.suppress(pd.DataFrame(_timing_rows), ["count"]).to_csv(
+        OUT_DIR / "timing_infection_hist.csv", index=False)
     print("  Saved timing_infection_hist.csv")
 else:
     print("  Timing plot skipped — infection_dttm not available in cohort parquet")
@@ -1323,7 +1331,7 @@ _comp_avail = [c for c in _COMP_COLS if c in features.columns]
 # the hours before their first vasopressin hour, or the whole trajectory for patients who
 # never received it -- so the same categories apply to both groups. A patient falls in
 # exactly one combination, so the four blocks partition every NE-initiating patient.
-_PS_MIN_CELL = 11
+_PS_MIN_CELL = sc.MIN_CELL
 # Dose-floor variants of the same crosstab. None keeps every NE initiator; a float keeps only
 # patients whose PEAK NEE during the pre-vasopressin window exceeded that value -- i.e. whose
 # shock was severe enough to reach that dose before the vasopressin decision was made. The
@@ -1510,7 +1518,7 @@ if _comp_avail and len(ever_vaso_ids) > 0:
             # hour in that window, not necessarily concurrently.
             plog.checkpoint("Analysis 2D_pressor_summary: pressor count, dose, "
                             "enrichment, mortality, PSM and survival before vaso")
-            _MIN_CELL = 11  # suppress cells derived from fewer than this many patients/patient-hours
+            _MIN_CELL = sc.MIN_CELL  # suppress cells derived from fewer than this many patients/patient-hours
             _full_pre = _fv[_fv["rel_hour"] < 0]
             if len(_full_pre) > 0:
                 _drug_used_per_pt = _full_pre.groupby("stay_id")[_comp_avail].apply(lambda d: (d > 0).any())
@@ -2710,7 +2718,7 @@ fig.suptitle(
     fontsize=12,
 )
 fig.tight_layout()
-savefig_robust(fig,PLOT_DIR / f"{SITE_LOWER}_analysis5_A.png", dpi=500, bbox_inches="tight")
+savefig_robust(fig,LOCAL_PLOT_DIR / f"{SITE_LOWER}_analysis5_A.png", dpi=500, bbox_inches="tight")
 plt.close(fig)
 print("  Saved analysis5_A")
 
@@ -2910,7 +2918,7 @@ if len(_tod_sofa) >= 10:
     )
     ax.legend(fontsize=10)
     fig.tight_layout()
-    savefig_robust(fig,PLOT_DIR / f"{SITE_LOWER}_analysis5_E_tod_vs_sofa.png",
+    savefig_robust(fig,LOCAL_PLOT_DIR / f"{SITE_LOWER}_analysis5_E_tod_vs_sofa.png",
                 dpi=500, bbox_inches="tight")
     plt.close(fig)
     print("  Saved analysis5_E")
@@ -3202,20 +3210,25 @@ pd.DataFrame(_rows).to_csv(AGG_DIR / "tod_init_features_binned.csv", index=False
 print("  7/15 tod_init_features_binned.csv")
 
 # ── 8. tod_init_features_lowess.csv ──────────────────────────────────────────
+# Evaluated on a fixed 0-23 h grid (not one row per initiator). Each smoothed value uses the
+# nearest frac x N initiators, so N >= MIN_CELL / frac keeps >= MIN_CELL behind every point.
+_LOWESS_FRAC = 0.4
+_LOWESS_GRID = np.arange(24, dtype=float)
 _rows = []
 for _col, _label in TOD_FEATURES:
     _sub = tod_init[["vaso_clock_hour", _col]].dropna()
-    if len(_sub) < 20:
+    if len(_sub) < max(20, sc.MIN_CELL / _LOWESS_FRAC):
         continue
     _x = _sub["vaso_clock_hour"].values.astype(float)
     _y = _sub[_col].values.astype(float)
     try:
-        _smooth = sm_lowess(_y, _x, frac=0.4, return_sorted=True)
-        for _xi, _yi in _smooth:
+        _smooth = sm_lowess(_y, _x, frac=_LOWESS_FRAC, xvals=_LOWESS_GRID)
+        for _xi, _yi in zip(_LOWESS_GRID, _smooth):
             _rows.append(dict(feature=_col, clock_hour=_xi, lowess_y=_yi))
     except Exception:
         pass
-pd.DataFrame(_rows).to_csv(AGG_DIR / "tod_init_features_lowess.csv", index=False)
+pd.DataFrame(_rows, columns=["feature", "clock_hour", "lowess_y"]).to_csv(
+    AGG_DIR / "tod_init_features_lowess.csv", index=False)
 print("  8/15 tod_init_features_lowess.csv")
 
 # ── 9. time_to_vaso_hist.csv ─────────────────────────────────────────────────
@@ -3226,7 +3239,7 @@ _n_total_cohort = len(_pat_ne_first)
 _n_never_vaso   = int((_pat_ne_first["ever_vaso"] == 0).sum())
 _hist_bins = np.arange(0, 122, 1)  # 1-hour bins
 _counts, _edges = np.histogram(_vt, bins=_hist_bins)
-pd.DataFrame(dict(
+sc.suppress(pd.DataFrame(dict(
     bin_left_hour=_edges[:-1],
     bin_right_hour=_edges[1:],
     count=_counts,
@@ -3234,7 +3247,7 @@ pd.DataFrame(dict(
     p75_hours=_vt.quantile(0.75),
     n_total_cohort=_n_total_cohort,
     n_never_vaso=_n_never_vaso,
-)).to_csv(AGG_DIR / "time_to_vaso_hist.csv", index=False)
+)), ["count", "n_total_cohort", "n_never_vaso"]).to_csv(AGG_DIR / "time_to_vaso_hist.csv", index=False)
 print("  9/15 time_to_vaso_hist.csv")
 
 # ── 10. wait_time_histograms.csv ─────────────────────────────────────────────
@@ -3263,7 +3276,7 @@ for _col in _wait_metric_cols:
     for _edge, _cnt in zip(_edges[:-1], _counts):
         _rows.append(dict(metric=_col, hours=float(_edge), count=int(_cnt),
                           median=_med, mean=_d.mean()))
-pd.DataFrame(_rows).to_csv(AGG_DIR / "wait_time_histograms.csv", index=False)
+sc.suppress(pd.DataFrame(_rows), ["count"]).to_csv(AGG_DIR / "wait_time_histograms.csv", index=False)
 print("  10/15 wait_time_histograms.csv")
 
 # ── 11. init_features_by_quartile.csv ────────────────────────────────────────
@@ -3391,12 +3404,12 @@ if _avail_drugs_13:
     #   direction == "before" → NE first, then vasopressin (the usual order)
     #   direction == "after"  → VASOPRESSIN GIVEN BEFORE NE; n is the count of
     #                           such patients and median_h/IQR the lead time
-    _TIMING_SUPPRESS_K = 11
+    _TIMING_SUPPRESS_K = sc.MIN_CELL
 
     def _timing_row(drug, direction, series, basis):
         _n = len(series)
         if _n < _TIMING_SUPPRESS_K:
-            return {"drug": drug, "direction": direction, "n": _n,
+            return {"drug": drug, "direction": direction, "n": None if sc.is_small(_n) else _n,
                     "suppressed": True, "median_h": None,
                     "q25_h": None, "q75_h": None, "basis": basis}
         return {"drug": drug, "direction": direction, "n": _n,

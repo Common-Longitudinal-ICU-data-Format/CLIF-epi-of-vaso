@@ -139,10 +139,12 @@ def flow_stages(fc: pd.DataFrame) -> list:
 
     Rows whose label contains "excluded" are exclusions (n = number excluded) EXCEPT the MIMIC
     "Restricted to anchor years ... (excluded N)" row, whose n is the retained count.
+    A count the site suppressed (1-10, written blank) is None.
     """
     stages, pending = [], []
     for _, row in fc.iterrows():
-        step, n = str(row["step"]), int(row["n_hospitalizations"])
+        step, n = str(row["step"]), row["n_hospitalizations"]
+        n = int(n) if pd.notna(n) else None
         low = step.lower()
         if low.startswith("note:"):
             continue
@@ -160,6 +162,8 @@ def flow_reconciles(stages: list) -> tuple:
     criterion (e.g. "NE started", "meets Sepsis-3"), so only require that N does not increase."""
     for i in range(1, len(stages)):
         prev_n, cur = stages[i - 1]["n"], stages[i]
+        if prev_n is None or cur["n"] is None or any(e["n"] is None for e in cur["exclusions_before"]):
+            continue                                  # a suppressed count: nothing to check
         excl_n = sum(e["n"] for e in cur["exclusions_before"])
         if cur["exclusions_before"]:
             if prev_n - excl_n != cur["n"]:
@@ -169,6 +173,10 @@ def flow_reconciles(stages: list) -> tuple:
             return False, (f"{cur['label']!r} (N={cur['n']:,}) exceeds the previous stage "
                            f"{stages[i-1]['label']!r} (N={prev_n:,})")
     return True, ""
+
+
+def _fmt_n(n) -> str:
+    return "<11" if n is None else f"{n:,}"
 
 
 def _clean(label: str) -> str:
@@ -199,7 +207,7 @@ def draw_flow_panel(ax, stages: list, title: str):
                                     boxstyle="round,pad=0.02,rounding_size=0.08", linewidth=1.3,
                                     edgecolor="#3a8a4a" if final else "#2c5f8a",
                                     facecolor="#e3f2e6" if final else "#eaf2f9"))
-        ax.text(main_x + main_w / 2, y, f"{_wrap(_clean(st['label']), 32)}\nNo. = {st['n']:,}",
+        ax.text(main_x + main_w / 2, y, f"{_wrap(_clean(st['label']), 32)}\nNo. = {_fmt_n(st['n'])}",
                 ha="center", va="center", fontsize=6.6, linespacing=1.35)
         if i == 0:
             continue
@@ -220,7 +228,7 @@ def draw_flow_panel(ax, stages: list, title: str):
                                             boxstyle="round,pad=0.02,rounding_size=0.06", linewidth=1.0,
                                             edgecolor="#a44444", facecolor="#fbeaea"))
                 ax.text(main_x + main_w + 0.35 + 2.3, ey,
-                        f"{_wrap('Excluded: ' + _clean(e['label']), 26)}\nNo. = {e['n']:,}",
+                        f"{_wrap('Excluded: ' + _clean(e['label']), 26)}\nNo. = {_fmt_n(e['n'])}",
                         ha="center", va="center", fontsize=6.0, color="#7a2222", linespacing=1.3)
 
 

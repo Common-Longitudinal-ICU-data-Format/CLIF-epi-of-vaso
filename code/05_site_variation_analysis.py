@@ -90,6 +90,7 @@ import glmm_cloglog as _glmm_mod
 import year_window as _yw
 import analysis_variants as _av
 import pipeline_log as plog
+import small_cells as sc
 
 warnings.filterwarnings("ignore")
 
@@ -519,9 +520,9 @@ MIN_HOSPITAL_N_PATIENTS = 30
 # such guarantee: a level with few patients is shrunk almost all the way to the mean, so it
 # is self-limiting rather than unstable. At 30 this floor was discarding most of the units
 # it was meant to protect (8 of 32 kept at UCMC, 26 of 96 at NU, 5 of 17 at RUSH), which
-# cost the caterpillar plots more than it bought. 10 keeps the disclosure guard on genuinely
-# tiny cells while letting the common units through.
-MIN_RE_LEVEL_N_PATIENTS = 10
+# cost the caterpillar plots more than it bought. The small-cell floor (11) keeps the
+# disclosure guard on genuinely tiny cells while letting the common units through.
+MIN_RE_LEVEL_N_PATIENTS = sc.MIN_CELL
 
 # fit_site_logistic fits ~12 parameters (6 continuous SOFA-component covariates
 # + rrt + device dummies + 3 NEE-spline terms, plus 3 more if the time spline is on) with no
@@ -1677,7 +1678,7 @@ def plot_approach2_nee_by_group(
 
 # Minimum patients per cell for outcome heatmaps (privacy floor + stability).
 # Must be defined before _draw_outcome_heatmap uses it as a default argument.
-_MIN_CELL_HM = 11
+_MIN_CELL_HM = sc.MIN_CELL
 
 # ── Location transition heatmap ───────────────────────────────────────────────
 def _draw_transition_heatmap(
@@ -1955,7 +1956,7 @@ def _draw_outcome_heatmap(
             if cnt == 0:
                 ax.text(j, i, "—", ha="center", va="center", fontsize=12, color="#cccccc")
             elif cnt < min_cell:
-                ax.text(j, i, f"n={cnt}", ha="center", va="center", fontsize=7, color="#aaaaaa")
+                ax.text(j, i, f"n<{min_cell}", ha="center", va="center", fontsize=7, color="#aaaaaa")
             elif np.isnan(v):
                 ax.text(j, i, f"n={cnt}", ha="center", va="center", fontsize=7, color="#aaaaaa")
             else:
@@ -2282,6 +2283,8 @@ def run_for_cohort(cohort_label: str):
                 # frame, in which case no CSV is written and the packet key is [].
                 glmm_re = _glmm_mod.random_effects_frame(
                     glmm, cohort_label, SITE_NAME, MIN_RE_LEVEL_N_PATIENTS)
+                # crude initiator counts per unit: also the packet's per_site_random_effects
+                glmm_re = sc.suppress(glmm_re, [c for c in glmm_re if c.startswith("n_initiators")])
                 if not glmm_re.empty:
                     glmm_re.to_csv(
                         out / f"glmm_random_effects_{cohort_label}_{SITE_NAME}.csv", index=False)

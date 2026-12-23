@@ -34,7 +34,6 @@ Usage:
 import json
 import re
 import sys
-import shutil
 from pathlib import Path
 
 import numpy as np
@@ -45,6 +44,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import year_window as _yw                      # noqa: E402  (needs the path insert above)
 import analysis_variants as _av                # noqa: E402  (window / model-arm layout)
 import pipeline_log as plog                    # noqa: E402  (checkpoint / timing output)
+import small_cells as sc                       # noqa: E402  (small-cell rule for uploads)
 
 # ============================================================
 # CONFIGURATION
@@ -119,7 +119,7 @@ TRAIN_FRAC       = 0.70
 VAL_FRAC         = 0.15
 # TEST_FRAC = 1 - TRAIN_FRAC - VAL_FRAC = 0.15
 
-SUPPRESS_K       = 11       # suppress cells derived from fewer than K patients
+SUPPRESS_K       = sc.MIN_CELL  # suppress cells derived from fewer than K patients
 ROUND_N          = 3        # decimal places for continuous statistics
 
 # Clinical features summarised at vasopressin initiation
@@ -276,6 +276,8 @@ def read_raw():
     frames for the secular-trend supplement (write_secular_trend_by_year).
     """
     coh = pd.read_parquet(INPUT_DIR / f"cohort_{COHORT_NAME}.parquet")
+    if "age" in coh.columns:
+        coh["age"] = coh["age"].clip(upper=sc.AGE_TOPCODE)   # no age above 89 in any summary
     feat = pd.read_parquet(INPUT_DIR / "features.parquet")
     # Filter features to this cohort's patients
     feat = feat[feat["stay_id"].isin(set(coh["stay_id"]))].copy()
@@ -360,7 +362,7 @@ def load_and_split(coh_all, feat_all):
 
 
 # ============================================================
-# OUTPUT 1: cohort_filter_counts.csv (copy as-is)
+# OUTPUT 1: cohort_filter_counts.csv (copy, counts 1-10 blanked)
 # ============================================================
 
 def write_filter_counts(year_retained: int | None = None,
@@ -377,7 +379,7 @@ def write_filter_counts(year_retained: int | None = None,
     dst = OUTPUT_DIR / f"cohort_filter_counts_{COHORT_NAME}.csv"
 
     if year_retained is None or year_excluded == 0:
-        shutil.copy2(src, dst)
+        sc.suppress(pd.read_csv(src), ["n_hospitalizations"]).to_csv(dst, index=False)
         print(f"  Copied  {dst.name}")
         return
 
@@ -385,7 +387,7 @@ def write_filter_counts(year_retained: int | None = None,
     row = _yw.filter_count_row(year_retained, year_excluded, year_label)
     # Appended last: the window is applied after the extract's final cohort step.
     fc = pd.concat([fc, pd.DataFrame([row])], ignore_index=True)
-    fc.to_csv(dst, index=False)
+    sc.suppress(fc, ["n_hospitalizations"]).to_csv(dst, index=False)
     print(f"  Wrote   {dst.name}  (+ year-window stage: {row['step']})")
 
 
@@ -1222,7 +1224,7 @@ def write_cohort_tables(coh_raw, feat_raw):
         "table3": build_table3(vaso_init, prehour),
     }
     out = OUTPUT_DIR / "cohort_tables.json"
-    out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    out.write_text(json.dumps(sc.suppress_json(payload), indent=2), encoding="utf-8")
     print(f"  Wrote   {out.name}")
 
 

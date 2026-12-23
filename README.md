@@ -290,6 +290,7 @@ Threshold/rule-optimality outputs (`<cohort>/threshold/`, `global_rules_<cohort>
 │   ├── analysis_variants.py           # Window / model-arm names and paths (shared)
 │   ├── year_window.py                 # Main-analysis year window (shared)
 │   ├── pipeline_log.py                # Timed checkpoint output (shared)
+│   ├── small_cells.py                 # Small-cell rule (counts 1-10) for uploaded files (shared)
 │   ├── model_diagnostics.py           # Model diagnostics helper, used by 05
 │   ├── glmm_cloglog.py + fit_glmer.R  # cloglog GLMM handoff to lme4, used by 05
 │   ├── run_pipeline.py                # Legacy orchestrator — run the steps individually instead
