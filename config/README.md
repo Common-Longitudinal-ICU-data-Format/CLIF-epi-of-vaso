@@ -33,7 +33,7 @@ The scripts create two per-site subfolders under `<OUTPUT_ROOT>/output/`:
 |----------|----------|---------|-------------|
 | `CLIF_DIR` | Yes | — | Root of CLIF 2.1.0 parquet tables |
 | `OUTPUT_ROOT` | Yes | — | Root for generated outputs; per-site subfolders are created under `output/` |
-| `LOCAL_TIMEZONE` | Yes (04) | — | Site IANA time zone (e.g. `"America/Chicago"`); used only to report hour of day at vasopressin start in local time |
+| `LOCAL_TIMEZONE` | Yes | — | Site IANA time zone (e.g. `"America/Chicago"`); used only to report hour of day at vasopressin start in local time; 01 stops if it is missing or invalid |
 | `TIMEZONE` | No | `"UTC"` | Must stay `"UTC"`; 01 stops on any other value |
 | `TRAJECTORY_HOURS` | No | `120` | Max trajectory length per patient |
 | `NE_WINDOW_HOURS` | No | `24` | NE start (t=0) must fall within ±this many hours of the infection anchor (abx/blood-culture event). Two-sided and inclusive |

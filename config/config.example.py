@@ -29,7 +29,7 @@ OUTPUT_ROOT = Path("/path/to/your/project")
 # Your site's IANA time zone (e.g. "America/New_York", "America/Los_Angeles").
 # Used only to report clock-hour outputs (hour of day at vasopressin start) in
 # local time; all other times stay UTC. Required by 04_epi_analysis.py.
-LOCAL_TIMEZONE = "America/Chicago"
+LOCAL_TIMEZONE = None   # REQUIRED, e.g. "America/Chicago"
 
 # --- Optional: adjust only if your protocol differs ---
 

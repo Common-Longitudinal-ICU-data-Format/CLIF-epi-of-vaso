@@ -47,6 +47,7 @@ elif sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
 import pandas as pd
 import numpy as np
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 if str(Path(__file__).parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).parent))
@@ -83,6 +84,7 @@ CLIF_DIR    = None   # REQUIRED
 OUTPUT_ROOT = None   # REQUIRED
 SITE_NAME   = "UCMC"
 TIMEZONE = "UTC"
+LOCAL_TIMEZONE = None   # REQUIRED; not used here, checked early for 04
 TRAJECTORY_HOURS = 120
 NE_WINDOW_HOURS = 24   # NE start must fall within ±this many hours of the infection anchor
 MIN_NE_RECORDS = 2     # ≥2 NE administrations
@@ -102,7 +104,7 @@ VASOPRESSOR_CATEGORIES = [
 _cfg = _load_site_config()
 if _cfg is not None:
     for _k in (
-        "CLIF_DIR", "OUTPUT_ROOT", "SITE_NAME", "TIMEZONE", "TRAJECTORY_HOURS",
+        "CLIF_DIR", "OUTPUT_ROOT", "SITE_NAME", "TIMEZONE", "LOCAL_TIMEZONE", "TRAJECTORY_HOURS",
         "NE_WINDOW_HOURS",
         "MIN_NE_RECORDS", "SOFA_THRESHOLD", "LACTATE_THRESHOLD", "MAP_THRESHOLD",
         "STEROID_CATEGORIES", "VASOPRESSOR_CATEGORIES",
@@ -122,6 +124,14 @@ if TIMEZONE != "UTC":
         f'ERROR: TIMEZONE is {TIMEZONE!r} in config/config.py but must stay "UTC".\n'
         "This script converts every time to naive UTC; any other value shifts some times "
         "against others.\nTo report clock hours in your site's local time, set LOCAL_TIMEZONE instead."
+    )
+# 04 needs LOCAL_TIMEZONE; check it here so a site finds out before the long extract.
+try:
+    ZoneInfo(LOCAL_TIMEZONE)
+except Exception:
+    sys.exit(
+        f"ERROR: LOCAL_TIMEZONE is {LOCAL_TIMEZONE!r} in config/config.py.\n"
+        'Set it to your site\'s IANA time zone, e.g. "America/Chicago" (used for local clock hours in 04).'
     )
 
 PATIENT_LEVEL_DIR = OUTPUT_ROOT / "output" / f"patient_level_data_{SITE_NAME}"
