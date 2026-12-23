@@ -1651,23 +1651,10 @@ def add_mbp(grid: pd.DataFrame, clif_dir: Path) -> pd.DataFrame:
     return grid
 
 
-def add_ventil(grid: pd.DataFrame, clif_dir: Path) -> pd.DataFrame:
-    resp = pd.read_parquet(clif_dir / "clif_respiratory_support.parquet")
-    imv = resp[resp["device_category"].isin(["IMV"])][
-        ["hospitalization_id", "recorded_dttm"]
-    ].copy()
-    imv = imv.rename(columns={"hospitalization_id": "stay_id"})
-    imv["recorded_dttm"] = to_naive_utc(imv["recorded_dttm"])
-
-    g = grid[["stay_id", "time_hour", "start_time", "end_time"]]
-    imv_g = imv.merge(g, on="stay_id")
-    imv_hr = (imv_g[(imv_g["recorded_dttm"] >= imv_g["start_time"]) &
-                    (imv_g["recorded_dttm"] < imv_g["end_time"])]
-              .groupby(["stay_id", "time_hour"]).size().reset_index(name="_n"))
-    imv_hr["ventil"] = 1
-    grid = grid.merge(imv_hr[["stay_id", "time_hour", "ventil"]],
-                      on=["stay_id", "time_hour"], how="left")
-    grid["ventil"] = grid["ventil"].fillna(0).astype(int)
+def add_ventil(grid: pd.DataFrame) -> pd.DataFrame:
+    """ventil = 1 while the carried-forward device_category from add_resp_support
+    is IMV (must run after it), so Table 1 and the 05 model see the same device state."""
+    grid["ventil"] = grid["device_category"].astype(str).str.lower().eq("imv").astype(int)
     return grid
 
 
@@ -2467,9 +2454,6 @@ def build_features(cohort: pd.DataFrame, co: ClifOrchestrator, clif_dir: Path) -
     plog.checkpoint("Adding MBP")
     grid = add_mbp(grid, clif_dir)
 
-    plog.checkpoint("Adding ventilation (IMV)")
-    grid = add_ventil(grid, clif_dir)
-
     plog.checkpoint("Adding RRT (CRRT + IHD)")
     grid = add_rrt(grid, clif_dir)
 
@@ -2498,6 +2482,9 @@ def build_features(cohort: pd.DataFrame, co: ClifOrchestrator, clif_dir: Path) -
     grid["p_f_ratio"] = np.where(
         po2_ok & fio2_ok, grid["po2_arterial"] / grid["fio2_set"], np.nan
     )
+
+    plog.checkpoint("Adding ventilation (IMV, from carried-forward device_category)")
+    grid = add_ventil(grid)
 
     plog.checkpoint("Adding explicit cessation flags (NE/vasopressin stopped events)")
     grid = add_explicitly_stopped(grid, clif_dir)
