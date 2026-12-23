@@ -93,16 +93,17 @@ WINDOW = _args.window
 # ── single source of truth for the model: reuse 05's code ─────────────────────
 _spec = importlib.util.spec_from_file_location("site05", BASE_DIR / "code" / "05_site_variation_analysis.py")
 m05 = importlib.util.module_from_spec(_spec)
-_argv, sys.argv = sys.argv, [sys.argv[0]]
+_argv, sys.argv = sys.argv, [sys.argv[0], "--window", WINDOW]
 try:
     _spec.loader.exec_module(m05)
 finally:
     sys.argv = _argv
 
-# m05 was imported with a blanked argv, so it parsed no --window of its own and is sitting
-# on the default. The pooled patient-level arm (B) below filters through m05.YEAR_MIN /
-# YEAR_MAX, so those bounds have to match the window 08 was asked for or arm B would be fit
-# on a different set of patients than the packets in arm A describe.
+# m05 is imported with only 08's --window, so an `--window all` run never reads the config's
+# main bounds (year_window stops when they are missing). The pooled patient-level arm (B)
+# below filters through m05.YEAR_MIN / YEAR_MAX, so those bounds have to match the window 08
+# was asked for or arm B would be fit on a different set of patients than the packets in
+# arm A describe.
 m05.WINDOW = WINDOW
 m05.YEAR_MIN, m05.YEAR_MAX = _av.window_bounds(WINDOW, m05._cfg)
 

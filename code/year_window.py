@@ -53,7 +53,8 @@ _YEAR_RE = re.compile(r"\b(1[89]\d{2}|20\d{2})\b")
 # Config access
 # ---------------------------------------------------------------------------
 def load_window(cfg=None, base_dir: Path | None = None) -> tuple[int | None, int | None]:
-    """Return (year_min, year_max) from config/config.py; (None, None) when unset.
+    """Return (year_min, year_max) from config/config.py; (None, None) when there is no
+    config.py. Stops with an error when config.py lacks either bound.
 
     Pass `cfg` when the calling script has already exec'd config.py (all of 02/04/05 do);
     otherwise give `base_dir` (the repo root) and this loads it by path, the same way the
@@ -70,8 +71,17 @@ def load_window(cfg=None, base_dir: Path | None = None) -> tuple[int | None, int
         cfg = _ilu.module_from_spec(spec)
         spec.loader.exec_module(cfg)
 
-    ymin = getattr(cfg, "ANALYSIS_YEAR_MIN", None)
-    ymax = getattr(cfg, "ANALYSIS_YEAR_MAX", None)
+    # A missing bound is not an open end: configs written before the bounds existed lack them,
+    # and treating that as None silently ran all years. Only an explicit None opens the window.
+    missing = [k for k in ("ANALYSIS_YEAR_MIN", "ANALYSIS_YEAR_MAX") if not hasattr(cfg, k)]
+    if missing:
+        raise SystemExit(
+            f"ERROR: {' and '.join(missing)} not set in config/config.py.\n"
+            "Copy the 'Main-analysis year window' block from config/config.example.py "
+            "(ANALYSIS_YEAR_MIN = 2019, ANALYSIS_YEAR_MAX = 2025). Set a bound to None only "
+            "for an open end on purpose."
+        )
+    ymin, ymax = cfg.ANALYSIS_YEAR_MIN, cfg.ANALYSIS_YEAR_MAX
     return (int(ymin) if ymin is not None else None,
             int(ymax) if ymax is not None else None)
 
