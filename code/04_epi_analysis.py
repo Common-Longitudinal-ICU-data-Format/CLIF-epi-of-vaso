@@ -293,7 +293,7 @@ NEE_WEIGHTS = {
     "phenylephrine":  0.1,
     "dopamine":       0.01,
     "vasopressin":    2.5,
-    "angiotensin ii": 10.0,
+    "angiotensin_ii": 10.0,
 }
 
 PALETTE = ["#4e79a7", "#f28e2b", "#e15759", "#76b7b2",
@@ -1310,7 +1310,7 @@ print("  Saved analysis2_C")
 # =============================================================================
 plog.checkpoint("Analysis 2_D: NEE component drugs pre-vaso stacked bar")
 
-_COMP_COLS = ["norepinephrine", "epinephrine", "phenylephrine", "dopamine", "angiotensin ii"]
+_COMP_COLS = ["norepinephrine", "epinephrine", "phenylephrine", "dopamine", "angiotensin_ii"]
 _COMP_LABELS = ["Norepinephrine", "Epinephrine", "Phenylephrine", "Dopamine", "Angiotensin II"]
 _COMP_COLORS = [PALETTE[0], PALETTE[2], PALETTE[1], PALETTE[3], PALETTE[4]]
 
@@ -3328,7 +3328,7 @@ _DRUG_DEFS_13 = [
     ("phenylephrine",  "PHENYL"),
     ("dopamine",       "DOPA"),
     ("epinephrine",    "EPI"),
-    ("angiotensin ii", "ANGII"),
+    ("angiotensin_ii", "ANGII"),
 ]
 _avail_drugs_13 = [(col, name) for col, name in _DRUG_DEFS_13 if col in features.columns]
 if _avail_drugs_13:

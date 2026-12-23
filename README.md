@@ -84,7 +84,7 @@ The following tables are required:
 4. **labs**: `hospitalization_id`, `lab_result_dttm`, `lab_category`, `lab_value`
    - `lab_category` = `'lactate'`, `'creatinine'`, `'bun'`
 5. **medication_admin_continuous**: `hospitalization_id`, `admin_dttm`, `med_name`, `med_category`, `med_dose`, `med_dose_unit`
-   - `med_category` = `'norepinephrine'`, `'vasopressin'`, `'epinephrine'`, `'phenylephrine'`, `'dopamine'`, `'angiotensin'`, `'hydrocortisone'`, `'dexamethasone'`, `'methylprednisolone'`
+   - `med_category` = `'norepinephrine'`, `'vasopressin'`, `'epinephrine'`, `'phenylephrine'`, `'dopamine'`, `'angiotensin_ii'`, `'hydrocortisone'`, `'dexamethasone'`, `'methylprednisolone'`
 6. **respiratory_support**: `hospitalization_id`, `recorded_dttm`, `device_category`
 7. **patient_assessments** (SOFA): `hospitalization_id`, `recorded_dttm`, `numerical_value`
 

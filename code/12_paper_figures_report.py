@@ -1300,12 +1300,12 @@ def section3_html() -> str:
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Pressor drug constants (shared by table builder and plot functions)
-_PRESSOR_DOSE_DRUGS  = ["epinephrine", "phenylephrine", "dopamine", "angiotensin ii"]
+_PRESSOR_DOSE_DRUGS  = ["epinephrine", "phenylephrine", "dopamine", "angiotensin_ii"]
 _PRESSOR_DOSE_LABELS = {
     "epinephrine":    "Epinephrine",
     "phenylephrine":  "Phenylephrine",
     "dopamine":       "Dopamine",
-    "angiotensin ii": "Angiotensin II",
+    "angiotensin_ii": "Angiotensin II",
 }
 
 # Drug display labels (broader, includes NE)
@@ -1314,14 +1314,14 @@ _DRUG_LABELS = {
     "epinephrine":    "Epinephrine",
     "phenylephrine":  "Phenylephrine",
     "dopamine":       "Dopamine",
-    "angiotensin ii": "Angiotensin II",
+    "angiotensin_ii": "Angiotensin II",
 }
 _DRUG_COLORS = {
     "norepinephrine": "#4e79a7",
     "epinephrine":    "#e15759",
     "phenylephrine":  "#76b7b2",
     "dopamine":       "#59a14f",
-    "angiotensin ii": "#edc948",
+    "angiotensin_ii": "#edc948",
     "multiple":       "#b07aa1",
     "direct":         "#aaaaaa",
 }
@@ -2057,7 +2057,7 @@ def _plot_pressor_strategy_bars() -> Path:
             "two_epi":          drug_ns.get("epinephrine",    0),
             "two_pe":           drug_ns.get("phenylephrine",  0),
             "two_da":           drug_ns.get("dopamine",       0),
-            "two_ang":          drug_ns.get("angiotensin ii", 0),
+            "two_ang":          drug_ns.get("angiotensin_ii", 0),
             "three_plus":       n_three_plus,
         }
 
