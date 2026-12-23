@@ -30,6 +30,7 @@ code/*
 !code/02_site_summary.py
 !code/04_epi_analysis.py
 !code/05_site_variation_analysis.py
+!code/06_check_upload.py
 # shared modules the steps above import
 !code/analysis_variants.py
 !code/year_window.py
