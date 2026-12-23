@@ -917,7 +917,7 @@ def write_initiation_profile_by_icu(coh, feat):
 # OUTPUT 5: cohort_tables.json  (Table 1 / 2 / 3 aggregates; formerly 03)
 # ============================================================
 
-_PRESSOR_COLS = ["norepinephrine", "epinephrine", "dopamine", "phenylephrine", "angiotensin ii"]
+_PRESSOR_COLS = ["norepinephrine", "epinephrine", "dopamine", "phenylephrine", "angiotensin_ii"]
 
 # variable -> (label unused here; kept only as column name) for each table.
 TABLE1_CONT = ["age", "weight", "cci_score", "norepinephrine", "nee", "heart_rate", "mbp", "mbp_min",

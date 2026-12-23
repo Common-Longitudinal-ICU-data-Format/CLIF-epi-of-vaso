@@ -1165,7 +1165,7 @@ else:
 # average per bin, no step-interpolation needed (unlike the KM curves above).
 # =============================================================================
 for POOL_SITES, BG_SITES, TAG in _POOL_RUNS:
-    _DOSE_COMP_COLS   = ["norepinephrine", "epinephrine", "phenylephrine", "dopamine", "angiotensin ii"]
+    _DOSE_COMP_COLS   = ["norepinephrine", "epinephrine", "phenylephrine", "dopamine", "angiotensin_ii"]
     _DOSE_COMP_LABELS = ["Norepinephrine", "Epinephrine", "Phenylephrine", "Dopamine", "Angiotensin II"]
     _DOSE_COMP_COLORS = [PALETTE[0], PALETTE[2], PALETTE[1], PALETTE[3], PALETTE[4]]
 

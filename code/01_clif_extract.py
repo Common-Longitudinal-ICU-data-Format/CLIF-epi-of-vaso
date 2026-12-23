@@ -96,7 +96,7 @@ STEROID_CATEGORIES = [
 ]
 VASOPRESSOR_CATEGORIES = [
     "norepinephrine", "epinephrine", "phenylephrine",
-    "vasopressin", "dopamine", "angiotensin ii",
+    "vasopressin", "dopamine", "angiotensin_ii",
 ]
 
 _cfg = _load_site_config()
@@ -1759,7 +1759,7 @@ _NEE_FACTORS_MCG = {
     "epinephrine":    1.0,
     "phenylephrine":  0.1,
     "dopamine":       0.01,
-    "angiotensin ii": 10.0,
+    "angiotensin_ii": 10.0,
 }
 _VASO_FACTOR_U_MIN = 2.5
 _ASSUMED_WEIGHT_KG = 70.0
@@ -1771,7 +1771,7 @@ _PREFERRED_UNITS_CONT = {
     "dopamine":       "mcg/kg/min",
     "vasopressin":    "u/min",
     "vasopressine":   "u/min",
-    "angiotensin ii": "mcg/kg/min",
+    "angiotensin_ii": "mcg/kg/min",
 }
 
 
@@ -1833,7 +1833,7 @@ _CONVERTED_DOSE_CEILING = {
     "epinephrine":    5.0,     # mcg/kg/min
     "phenylephrine":  20.0,    # mcg/kg/min
     "dopamine":       50.0,    # mcg/kg/min; max clinical rate is 20
-    "angiotensin ii": 0.1,     # mcg/kg/min; max labelled rate is 0.08
+    "angiotensin_ii": 0.1,     # mcg/kg/min; max labelled rate is 0.08
     "vasopressin":    0.2,     # units/min; usual fixed rate is 0.03-0.04
 }
 
@@ -1938,6 +1938,9 @@ def repair_vasoactive_dose_units(med_df: pd.DataFrame, verbose: bool = True) -> 
 
 def _load_and_convert_meds(co: ClifOrchestrator, stay_ids: list) -> pd.DataFrame:
     co.load_table("medication_admin_continuous", filters={"hospitalization_id": stay_ids})
+    # mCIDE renamed "angiotensin" to "angiotensin_ii"; clifpy 0.5.0 still validates the old name.
+    _m = co.medication_admin_continuous.df
+    _m["med_category"] = _m["med_category"].replace({"angiotensin": "angiotensin_ii"})
     co.load_table("vitals", filters={
         "hospitalization_id": stay_ids,
         "vital_category": ["weight_kg"],
@@ -2051,7 +2054,7 @@ def add_nee(grid: pd.DataFrame, meds: pd.DataFrame) -> pd.DataFrame:
     return grid
 
 
-_NEE_COMPONENT_CATS = ["epinephrine", "phenylephrine", "dopamine", "angiotensin ii"]
+_NEE_COMPONENT_CATS = ["epinephrine", "phenylephrine", "dopamine", "angiotensin_ii"]
 
 
 def add_nee_components(grid: pd.DataFrame, meds: pd.DataFrame) -> pd.DataFrame:

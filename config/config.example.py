@@ -56,5 +56,5 @@ STEROID_CATEGORIES = [
 ]
 VASOPRESSOR_CATEGORIES = [
     "norepinephrine", "epinephrine", "phenylephrine",
-    "vasopressin", "dopamine", "angiotensin",
+    "vasopressin", "dopamine", "angiotensin_ii",
 ]
