@@ -120,14 +120,14 @@ WINDOW = _args.window
 HOURS_WINDOW = max(1, int(_args.hours))
 
 # ── reuse 08's packet loading, reference patient and pooling ──────────────────
-# 08 parses its own args at import time, so it is imported with a blanked argv (the same
-# trick 08 itself uses to import 05) and then told which window this run is for. Importing
+# 08 parses its own args at import time, so it is imported with only this run's --window
+# (the same trick 08 itself uses to import 05), which 08 hands on to 05. Importing
 # it rather than restating load_packets / design_rows / dl_pool keeps the reference patient,
 # the packet validity checks and the pooling identical to the main cross-site analysis.
 _spec = importlib.util.spec_from_file_location(
     "x08", BASE_DIR / "code" / "08_cross_site_variation_analysis.py")
 m08 = importlib.util.module_from_spec(_spec)
-_argv, sys.argv = sys.argv, [sys.argv[0]]
+_argv, sys.argv = sys.argv, [sys.argv[0], "--window", WINDOW]
 try:
     _spec.loader.exec_module(m08)
 finally:

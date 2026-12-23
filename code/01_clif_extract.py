@@ -51,6 +51,7 @@ from pathlib import Path
 if str(Path(__file__).parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).parent))
 import pipeline_log as plog              # noqa: E402  (needs the path insert above)
+import year_window as _yw                # noqa: E402  (needs the path insert above)
 
 try:
     from clifpy import ClifOrchestrator
@@ -110,6 +111,8 @@ if _cfg is not None:
         if hasattr(_cfg, _k):
             globals()[_k] = getattr(_cfg, _k)
     del _k
+    # 01 keeps every year, but 02/04/05 need the bounds: stop now, not after the extract.
+    _yw.load_window(_cfg)
 del _cfg
 
 if CLIF_DIR is None or OUTPUT_ROOT is None:
