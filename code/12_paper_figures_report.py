@@ -3722,7 +3722,7 @@ def build_vaso_timing_table_html() -> str:
                     continue
                 r = r.iloc[0]
                 if bool(r.get("suppressed")) or pd.isna(r.get("median_h")):
-                    cells.append(f"{int(r['n'])} (n<11)" if int(r["n"]) < 11 else f"{int(r['n']):,}")
+                    cells.append("n<11" if pd.isna(r["n"]) else f"{int(r['n']):,}")
                 else:
                     cells.append(f"{r['median_h']:.1f} [{r['q25_h']:.1f}, {r['q75_h']:.1f}] (n={int(r['n']):,})")
             if pooled:

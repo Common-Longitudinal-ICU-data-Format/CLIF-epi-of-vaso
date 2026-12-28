@@ -34,6 +34,7 @@ code/*
 !code/analysis_variants.py
 !code/year_window.py
 !code/pipeline_log.py
+!code/small_cells.py
 !code/model_diagnostics.py
 !code/glmm_cloglog.py
 !code/fit_glmer.R
