@@ -108,6 +108,7 @@ once per window, and 05 once per window per model arm.
 | 02 | `02_site_summary.py` | Aggregate-only Table 1, by-vaso-status table, features at initiation (overall / by ICU / by hospital), split counts, filter counts, and `cohort_tables.json` (Tables 1–3 incl. Mann-Whitney U for van Elteren pooling), plus `secular_trend_by_year.csv` — the one output computed over **all** years (see the year-window section) |
 | 04 | `04_epi_analysis.py` | KM / CIF by NEE bin, dose contribution per drug, pressor counts, pressor strategy (counts, enrichment, survival, PSM), vasopressor combinations and timing. Aggregate CSVs in `<cohort>/epi_analysis/`, figures in `<cohort>/plots/` |
 | 05 | `05_site_variation_analysis.py` | The site GLM / GLMM (below) in each model arm, ICU-type effective intercepts, reference-patient P(vaso) plots, model diagnostics, location-transition heatmaps. Writes `models/<arm>/site_variation_packet_<cohort>_<SITE>.json` |
+| 06 | `06_check_upload.py` | Run last, by hand (not in `run_pipeline.py`). Fails on a missing file 07–14 read, a missing model packet, no year window, an all-zero / all-blank feature, or a count from 1 to 10; prints cohort N next to model N; writes `upload_check.log` and `upload_manifest.json` to the upload folder. `--upload-dir` re-checks received files without writing |
 
 Steps 01–05 are site-specific: no pooling happens before the coordinating scripts.
 

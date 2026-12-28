@@ -202,6 +202,8 @@ where `<arm>` is `base` or `lactate`. The coordinating site reads the packet fro
 
 ### 7. Share your upload folder
 
+Run `uv run python code/06_check_upload.py` first: it names any missing file, missing model packet, all-zero feature or count from 1 to 10, and writes `upload_check.log` and `upload_manifest.json` into the folder.
+
 **Share only `output/upload_to_box_<SITE>/`** with the coordinating site. This folder contains no
 patient-level data.
 
@@ -279,6 +281,7 @@ Threshold/rule-optimality outputs (`<cohort>/threshold/`, `global_rules_<cohort>
 │   ├── 02_site_summary.py             # Federated aggregate summary (per site, per cohort)
 │   ├── 04_epi_analysis.py             # Epidemiological characterization (per site)
 │   ├── 05_site_variation_analysis.py  # Site hazard GLM / GLMM (per site, per model arm)
+│   ├── 06_check_upload.py             # Pre-upload check + manifest (per site, run last)
 │   ├── 07_multisite_epi_plots.py      # Multi-site epi figures (coordinating site)
 │   ├── 08_cross_site_variation_analysis.py  # Pooled GLM + DL meta-analysis (coordinating site)
 │   ├── 09_cohort_descriptives.py      # Patient flow, combinations, ICU profile (coordinating)
