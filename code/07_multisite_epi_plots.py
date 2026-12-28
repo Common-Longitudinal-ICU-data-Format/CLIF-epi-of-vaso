@@ -1061,7 +1061,8 @@ if any(v is not None for v in dfs11.values()):
 print("Figure 12: Forest plot — log(NEE before initiation) coefficients...")
 
 dfs12 = {s: load(s, "log_nee_at_init_lm.csv") for s in SITES}
-valid12 = {s: df for s, df in dfs12.items() if df is not None}
+# 04 writes a one-row model_status="failed" stub when this site's fit failed
+valid12 = {s: df for s, df in dfs12.items() if df is not None and "model_status" not in df.columns}
 
 if valid12:
     # Collect unique covariate labels (excluding Intercept) in first-site order
