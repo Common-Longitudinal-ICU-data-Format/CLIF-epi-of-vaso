@@ -31,6 +31,7 @@ The scripts create two per-site subfolders under `<OUTPUT_ROOT>/output/`:
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
+| `SITE_NAME` | Yes | — | Short site name used in the output folder and upload file names. Change it: the example's `"UCMC"` uploads your results as UCMC's |
 | `CLIF_DIR` | Yes | — | Root of CLIF 2.1.0 parquet tables |
 | `OUTPUT_ROOT` | Yes | — | Root for generated outputs; per-site subfolders are created under `output/` |
 | `TIMEZONE` | No | `"UTC"` | Timezone for datetime parsing |

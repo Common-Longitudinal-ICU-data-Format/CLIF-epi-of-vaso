@@ -34,7 +34,6 @@ Usage:
 import json
 import re
 import sys
-import shutil
 from pathlib import Path
 
 import numpy as np
@@ -45,6 +44,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import year_window as _yw                      # noqa: E402  (needs the path insert above)
 import analysis_variants as _av                # noqa: E402  (window / model-arm layout)
 import pipeline_log as plog                    # noqa: E402  (checkpoint / timing output)
+import small_cells as sc                       # noqa: E402  (small-cell rule for uploads)
 
 # ============================================================
 # CONFIGURATION
@@ -76,7 +76,8 @@ _cli_args, _passthrough_args = _parser.parse_known_args()
 
 if _cli_args.cohort == "both":
     import subprocess
-    for _c in ("sepsis3", "rhee_clifpy"):
+    _failed = []
+    for _c in ("sepsis3", "rhee", "rhee_clifpy"):
         _cmd = [sys.executable, __file__, "--cohort", _c]
         if _cli_args.site:
             _cmd += ["--site", _cli_args.site]
@@ -85,7 +86,11 @@ if _cli_args.cohort == "both":
         print(f"[02_site_summary] $ {' '.join(_cmd)}", flush=True)
         _result = subprocess.run(_cmd)
         if _result.returncode != 0:
-            raise SystemExit(_result.returncode)
+            _failed.append(_c)
+    # One cohort failing must not stop the others, nor look like a clean run.
+    if _failed:
+        print(f"\n[02_site_summary] {len(_failed)} cohort(s) FAILED: {', '.join(_failed)}")
+        raise SystemExit(1)
     raise SystemExit(0)
 
 _cfg = _load_site_config()
@@ -119,7 +124,7 @@ TRAIN_FRAC       = 0.70
 VAL_FRAC         = 0.15
 # TEST_FRAC = 1 - TRAIN_FRAC - VAL_FRAC = 0.15
 
-SUPPRESS_K       = 11       # suppress cells derived from fewer than K patients
+SUPPRESS_K       = sc.MIN_CELL  # suppress cells derived from fewer than K patients
 ROUND_N          = 3        # decimal places for continuous statistics
 
 # Clinical features summarised at vasopressin initiation
@@ -276,6 +281,8 @@ def read_raw():
     frames for the secular-trend supplement (write_secular_trend_by_year).
     """
     coh = pd.read_parquet(INPUT_DIR / f"cohort_{COHORT_NAME}.parquet")
+    if "age" in coh.columns:
+        coh["age"] = coh["age"].clip(upper=sc.AGE_TOPCODE)   # no age above 89 in any summary
     feat = pd.read_parquet(INPUT_DIR / "features.parquet")
     # Filter features to this cohort's patients
     feat = feat[feat["stay_id"].isin(set(coh["stay_id"]))].copy()
@@ -360,7 +367,7 @@ def load_and_split(coh_all, feat_all):
 
 
 # ============================================================
-# OUTPUT 1: cohort_filter_counts.csv (copy as-is)
+# OUTPUT 1: cohort_filter_counts.csv (copy, counts 1-10 blanked)
 # ============================================================
 
 def write_filter_counts(year_retained: int | None = None,
@@ -377,7 +384,7 @@ def write_filter_counts(year_retained: int | None = None,
     dst = OUTPUT_DIR / f"cohort_filter_counts_{COHORT_NAME}.csv"
 
     if year_retained is None or year_excluded == 0:
-        shutil.copy2(src, dst)
+        sc.suppress(pd.read_csv(src), ["n_hospitalizations"]).to_csv(dst, index=False)
         print(f"  Copied  {dst.name}")
         return
 
@@ -385,7 +392,7 @@ def write_filter_counts(year_retained: int | None = None,
     row = _yw.filter_count_row(year_retained, year_excluded, year_label)
     # Appended last: the window is applied after the extract's final cohort step.
     fc = pd.concat([fc, pd.DataFrame([row])], ignore_index=True)
-    fc.to_csv(dst, index=False)
+    sc.suppress(fc, ["n_hospitalizations"]).to_csv(dst, index=False)
     print(f"  Wrote   {dst.name}  (+ year-window stage: {row['step']})")
 
 
@@ -537,7 +544,8 @@ def write_baseline_table1(coh):
             rows.extend(_cat_rows(col, col, groups_df, group_n))
 
     out = OUTPUT_DIR / "baseline_table1.csv"
-    pd.DataFrame(rows).to_csv(out, index=False)
+    sc.suppress(pd.DataFrame(rows), [f"{g}_n_missing" for g in ("vaso", "no_vaso", "overall")]).to_csv(
+        out, index=False)
     print(f"  Wrote   {out.name}")
 
 
@@ -597,7 +605,7 @@ def _feature_stats_row(arr: pd.Series, n_total: int, extra: dict | None = None) 
     n      = len(arr)
     n_miss = n_total - n
     row = dict(extra or {})
-    row.update({"n": _n_str(n), "n_missing": n_miss})
+    row.update({"n": _n_str(n), "n_missing": None if sc.is_small(n_miss) else n_miss})
     if n >= SUPPRESS_K:
         row.update({
             "mean":   _r(arr.mean()),   "sd":     _r(arr.std()),
@@ -1222,7 +1230,7 @@ def write_cohort_tables(coh_raw, feat_raw):
         "table3": build_table3(vaso_init, prehour),
     }
     out = OUTPUT_DIR / "cohort_tables.json"
-    out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    out.write_text(json.dumps(sc.suppress_json(payload), indent=2), encoding="utf-8")
     print(f"  Wrote   {out.name}")
 
 
@@ -1356,6 +1364,15 @@ def main():
             f"ERROR: 02 needs 01's output for {SITE_NAME}. Run 01_clif_extract.py (or "
             f"01b_mimic_extract.py) first, then check OUTPUT_ROOT / SITE_NAME in config/config.py."
         )
+    # Delete this step's previous outputs, so a crash below cannot leave them to be read as this
+    # run's. Only 02's own files (add new ones here): 04 (epi_analysis/, plots/, definitions.json)
+    # and 05 (models/) share this folder. After the input check, so a machine without this site's
+    # patient-level data (e.g. one holding the site's received upload) never deletes anything.
+    for _pat in ("README.md", "baseline_table1.csv", f"cohort_filter_counts_{COHORT_NAME}.csv",
+                 "cohort_tables.json", "feature_at_initiation*.csv",
+                 "initiation_profile_by_icu.csv", "secular_trend_by_year.csv", "split_counts.csv"):
+        for _f in OUTPUT_DIR.glob(_pat):
+            _f.unlink()
 
     plog.checkpoint("Reading patient-level data (all years)")
     coh_all_years, feat_all_years = read_raw()

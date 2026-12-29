@@ -75,18 +75,34 @@ upload folder** — that run is missing the primary model. A successful fit prin
 
 ## Required CLIF tables and fields
 
-The following tables are required:
+The following tables are required. The list covers what `01_clif_extract.py` reads itself and
+what clifpy reads for it (SOFA, `compute_ase` for the `rhee_clifpy` cohort, the Charlson index).
 
-1. **patient**: `patient_id`, `race_category`, `ethnicity_category`, `sex_category`
-2. **hospitalization**: `patient_id`, `hospitalization_id`, `admission_dttm`, `discharge_dttm`, `age_at_admission`
+1. **patient**: `patient_id`, `race_category`, `ethnicity_category`, `sex_category`, `death_dttm`
+2. **hospitalization**: `patient_id`, `hospitalization_id`, `admission_dttm`, `discharge_dttm`, `discharge_category`, `age_at_admission`
 3. **vitals**: `hospitalization_id`, `recorded_dttm`, `vital_category`, `vital_value`
-   - `vital_category` = `'map'`
-4. **labs**: `hospitalization_id`, `lab_result_dttm`, `lab_category`, `lab_value`
-   - `lab_category` = `'lactate'`, `'creatinine'`, `'bun'`
-5. **medication_admin_continuous**: `hospitalization_id`, `admin_dttm`, `med_name`, `med_category`, `med_dose`, `med_dose_unit`
-   - `med_category` = `'norepinephrine'`, `'vasopressin'`, `'epinephrine'`, `'phenylephrine'`, `'dopamine'`, `'angiotensin'`, `'hydrocortisone'`, `'dexamethasone'`, `'methylprednisolone'`
-6. **respiratory_support**: `hospitalization_id`, `recorded_dttm`, `device_category`
-7. **patient_assessments** (SOFA): `hospitalization_id`, `recorded_dttm`, `numerical_value`
+   - `vital_category` = `'map'`, `'heart_rate'`, `'spo2'`, `'temp_c'`, `'respiratory_rate'`, `'weight_kg'`
+4. **labs**: `hospitalization_id`, `lab_result_dttm`, `lab_category`, `lab_value_numeric`
+   - `lab_category` = `'lactate'`, `'creatinine'`, `'bun'`, `'wbc'`, `'hemoglobin'`, `'platelet_count'`, `'bilirubin_total'`, `'po2_arterial'`
+5. **medication_admin_continuous**: `hospitalization_id`, `admin_dttm`, `med_category`, `med_group`, `med_dose`, `med_dose_unit`, `mar_action_category`, `mar_action_name`
+   - `med_category` = `'norepinephrine'`, `'vasopressin'`, `'epinephrine'`, `'phenylephrine'`, `'dopamine'`, `'angiotensin_ii'`, `'dobutamine'`
+   - `med_group` = `'vasoactives'`, `'fluids_electrolytes'`
+6. **respiratory_support**: `hospitalization_id`, `recorded_dttm`, `device_category`, `fio2_set`
+7. **patient_assessments**: `hospitalization_id`, `recorded_dttm`, `assessment_category`, `numerical_value`
+   - `assessment_category` = `'gcs_total'`
+8. **adt**: `hospitalization_id`, `in_dttm`, `out_dttm`, `location_category`; `location_type`, `location_name`, `hospital_id`, `hospital_type` are used when present
+   - `location_category` = `'icu'`, `'procedural'`
+9. **medication_admin_intermittent**: `hospitalization_id`, `admin_dttm`, `med_category`, `med_group`, `med_route_category`
+   - `med_group` = `'CMS_sepsis_qualifying_antibiotics'`
+   - `med_category` = `'hydrocortisone'`, `'dexamethasone'`, `'methylprednisolone'`, `'fludrocortisone'`, `'prednisolone'`, `'prednisone'`
+10. **microbiology_culture**: `hospitalization_id`, `collect_dttm`, `fluid_category`, `method_category`
+    - `fluid_category` = `'blood_buffy'`; `method_category` = `'culture'`
+11. **crrt_therapy**: `hospitalization_id`, `recorded_dttm`
+12. **hospital_diagnosis**: `hospitalization_id`, `diagnosis_code`, `diagnosis_code_format`, `poa_present`
+
+Optional (if absent, 01 prints a note and sets `cvc_during_hosp` to 0):
+
+13. **patient_procedures**: `hospitalization_id`, `procedure_code`, `procedure_code_format`, `procedure_billed_dttm`
 
 The [clifpy](https://common-longitudinal-icu-data-format.github.io/clifpy/) package is used for SOFA score computation and outlier handling.
 
@@ -116,10 +132,14 @@ Each definition first identifies an **infection anchor** from antibiotics and bl
 
 ```bash
 cp config/config.example.py config/config.py
-# Edit config/config.py: set CLIF_DIR and OUTPUT_ROOT for your site
 ```
 
-The scripts create per-site subfolders under `<OUTPUT_ROOT>/output/` automatically. See [`config/README.md`](config/README.md) for details.
+Edit `config/config.py` and set `SITE_NAME`, `CLIF_DIR`, `OUTPUT_ROOT` and every other value
+marked **Required** in the table in [`config/README.md`](config/README.md), which is the full list.
+**`SITE_NAME` names your output folders and uploads: if you leave the example's `"UCMC"`, your
+results are uploaded as UCMC's.**
+
+The scripts create per-site subfolders under `<OUTPUT_ROOT>/output/` automatically.
 
 ### 2. Set up the environment
 
@@ -201,6 +221,8 @@ where `<arm>` is `base` or `lactate`. The coordinating site reads the packet fro
 
 ### 7. Share your upload folder
 
+Run `uv run python code/06_check_upload.py` first: it names any missing file, missing model packet, all-zero feature or count from 1 to 10, and writes `upload_check.log` and `upload_manifest.json` into the folder.
+
 **Share only `output/upload_to_box_<SITE>/`** with the coordinating site. This folder contains no
 patient-level data.
 
@@ -276,6 +298,7 @@ Threshold/rule-optimality outputs (`<cohort>/threshold/`, `global_rules_<cohort>
 │   ├── 02_site_summary.py             # Federated aggregate summary (per site, per cohort)
 │   ├── 04_epi_analysis.py             # Epidemiological characterization (per site)
 │   ├── 05_site_variation_analysis.py  # Site hazard GLM / GLMM (per site, per model arm)
+│   ├── 06_check_upload.py             # Pre-upload check + manifest (per site, run last)
 │   ├── 07_multisite_epi_plots.py      # Multi-site epi figures (coordinating site)
 │   ├── 08_cross_site_variation_analysis.py  # Pooled GLM + DL meta-analysis (coordinating site)
 │   ├── 09_cohort_descriptives.py      # Patient flow, combinations, ICU profile (coordinating)
@@ -287,6 +310,7 @@ Threshold/rule-optimality outputs (`<cohort>/threshold/`, `global_rules_<cohort>
 │   ├── analysis_variants.py           # Window / model-arm names and paths (shared)
 │   ├── year_window.py                 # Main-analysis year window (shared)
 │   ├── pipeline_log.py                # Timed checkpoint output (shared)
+│   ├── small_cells.py                 # Small-cell rule (counts 1-10) for uploaded files (shared)
 │   ├── model_diagnostics.py           # Model diagnostics helper, used by 05
 │   ├── glmm_cloglog.py + fit_glmer.R  # cloglog GLMM handoff to lme4, used by 05
 │   ├── run_pipeline.py                # Legacy orchestrator — run the steps individually instead

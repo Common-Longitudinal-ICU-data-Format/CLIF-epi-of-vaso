@@ -45,7 +45,9 @@ import pipeline_log as plog              # noqa: E402  (needs the path insert ab
 
 try:
     from clifpy import ClifOrchestrator
-    from clifpy.utils.sofa import REQUIRED_SOFA_CATEGORIES_BY_TABLE, DEVICE_RANK_DICT
+    from clifpy.utils.sofa import DEVICE_RANK_DICT
+    from clifpy.utils.sofa_polars import compute_sofa_polars
+    import polars as pl
     from clifpy.utils.comorbidity import calculate_cci
     from clifpy.utils.ase import compute_ase
 except ModuleNotFoundError:
@@ -76,6 +78,7 @@ SITE_NAME   = "UCMC"
 TIMEZONE = "UTC"
 TRAJECTORY_HOURS = 120
 NE_WINDOW_HOURS = 24   # NE start must fall within ±this many hours of the infection anchor
+SOFA_WINDOW_HOURS = 24  # hourly SOFA = worst values over this many hours, ending at the end of each grid hour
 MIN_NE_RECORDS = 2     # ≥2 NE administrations
 SOFA_THRESHOLD = 2.0   # kept for config compatibility; not used as inclusion criterion
 LACTATE_THRESHOLD = 2.0
@@ -918,71 +921,6 @@ def get_comorbidities(clif_dir: Path, hosp_ids: set) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
-# Phase A-6: clifpy SOFA helpers
-# ---------------------------------------------------------------------------
-def _load_sofa_tables(co: ClifOrchestrator, hosp_ids: list) -> None:
-    co.load_table("labs", filters={
-        "hospitalization_id": hosp_ids,
-        "lab_category": ["creatinine", "platelet_count", "po2_arterial",
-                         "bilirubin_total", "lactate"],
-    })
-    co.load_table("vitals", filters={
-        "hospitalization_id": hosp_ids,
-        "vital_category": ["map", "spo2", "weight_kg"],
-    })
-    co.load_table("patient_assessments", filters={
-        "hospitalization_id": hosp_ids,
-        "assessment_category": ["gcs_total"],
-    })
-    co.load_table("medication_admin_continuous", filters={"hospitalization_id": hosp_ids})
-    co.load_table("respiratory_support", filters={"hospitalization_id": hosp_ids})
-
-    med_df = co.medication_admin_continuous.df.copy()
-    med_df = med_df[med_df["med_dose"].notna() & med_df["med_dose_unit"].notna()]
-    co.medication_admin_continuous.df = med_df
-    co.medication_admin_continuous.df_converted = med_df.copy()
-    co.medication_admin_continuous.df_converted["_convert_status"] = "success"
-
-
-def _add_missing_med_cols(co: ClifOrchestrator) -> None:
-    for col in ["norepinephrine_mcg_kg_min", "epinephrine_mcg_kg_min",
-                "dopamine_mcg_kg_min", "dobutamine_mcg_kg_min"]:
-        if col not in co.wide_df.columns:
-            co.wide_df[col] = 0.0
-
-
-def compute_sofa_at_ne_start(ne_df: pd.DataFrame, co: ClifOrchestrator) -> pd.DataFrame:
-    """SOFA score in the 24 h window starting at first_norepi_time.
-
-    Returns: hospitalization_id, sepsis_onset_sofa
-    """
-    sofa_window = ne_df[["hospitalization_id", "first_norepi_time"]].copy()
-    sofa_window["start_time"] = tz_coerce(
-        pd.to_datetime(sofa_window["first_norepi_time"]), TIMEZONE
-    )
-    sofa_window["end_time"] = sofa_window["start_time"] + pd.Timedelta(hours=24)
-
-    hosp_ids = sofa_window["hospitalization_id"].tolist()
-    _load_sofa_tables(co, hosp_ids)
-    co.create_wide_dataset(
-        category_filters=REQUIRED_SOFA_CATEGORIES_BY_TABLE,
-        cohort_df=sofa_window,
-        return_dataframe=True,
-    )
-    _add_missing_med_cols(co)
-    sofa = co.compute_sofa_scores(
-        wide_df=co.wide_df,
-        id_name="hospitalization_id",
-        fill_na_scores_with_zero=True,
-        remove_outliers=True,
-        create_new_wide_df=False,
-    )
-    return sofa[["hospitalization_id", "sofa_total"]].rename(
-        columns={"sofa_total": "sepsis_onset_sofa"}
-    )
-
-
-# ---------------------------------------------------------------------------
 # Phase A-7: Cohort DataFrame assembly helper
 # ---------------------------------------------------------------------------
 def _assemble_cohort_df(
@@ -1066,8 +1004,8 @@ def _assemble_cohort_df(
 # ---------------------------------------------------------------------------
 # Phase A: Full cohort assembly
 # ---------------------------------------------------------------------------
-def build_cohort(clif_dir: Path, co: ClifOrchestrator) -> tuple:
-    """Identify Sepsis-3 and Rhee-clifpy cohorts with t=0 at NE start.
+def build_cohort(clif_dir: Path) -> tuple:
+    """Identify Sepsis-3, Rhee (hand-coded), and Rhee-clifpy cohorts with t=0 at NE start.
 
     Returns:
         (cohort_s3, cohort_rhee_clifpy, filter_s3, filter_rhee_clifpy)
@@ -1129,12 +1067,6 @@ def build_cohort(clif_dir: Path, co: ClifOrchestrator) -> tuple:
     rhee_clifpy_df["infection_dttm"] = rhee_clifpy_df["blood_culture_dttm"]
     cohort_s3          = _assemble_cohort_df(sepsis3_df,    ne_union, icu, mortality)
     cohort_rhee_clifpy = _assemble_cohort_df(rhee_clifpy_df, ne_union, icu, mortality)
-
-    plog.checkpoint("Step 6: SOFA at NE start (union cohort via clifpy)")
-    sofa_df = compute_sofa_at_ne_start(ne_union, co)
-    sofa_map = sofa_df.set_index("hospitalization_id")["sepsis_onset_sofa"]
-    cohort_s3["sepsis_onset_sofa"]          = cohort_s3["stay_id"].map(sofa_map)
-    cohort_rhee_clifpy["sepsis_onset_sofa"] = cohort_rhee_clifpy["stay_id"].map(sofa_map)
 
     plog.checkpoint("Step 7: initial lactate within +/-24 h of NE start")
     # Sepsis-3: initial_lactate already embedded in identify_sepsis3_cohort output
@@ -2081,35 +2013,36 @@ def add_mar_actions(grid: pd.DataFrame, clif_dir: Path) -> pd.DataFrame:
     return grid
 
 
-def add_hourly_sofa(grid: pd.DataFrame, co: ClifOrchestrator) -> pd.DataFrame:
-    cohort_ids = grid["stay_id"].unique().tolist()
+# clifpy joins every row of a stay to every window of that stay before filtering, so memory grows
+# with stays x windows; on demo density 1,000 stays peak at about 1.7 GB.
+SOFA_CHUNK_STAYS = 1000
 
-    traj = (grid.groupby("stay_id")
-            .agg(start_time=("start_time", "min"), end_time=("end_time", "max"))
-            .reset_index()
-            .rename(columns={"stay_id": "hospitalization_id"}))
-    traj["start_time"] = pd.to_datetime(traj["start_time"], utc=True)
-    traj["end_time"]   = pd.to_datetime(traj["end_time"],   utc=True)
 
-    _load_sofa_tables(co, cohort_ids)
-    co.create_wide_dataset(
-        category_filters=REQUIRED_SOFA_CATEGORIES_BY_TABLE,
-        cohort_df=traj,
-        return_dataframe=True,
-    )
-    _add_missing_med_cols(co)
+def add_hourly_sofa(grid: pd.DataFrame) -> pd.DataFrame:
+    """SOFA for each grid hour: worst values in (end_time - SOFA_WINDOW_HOURS, end_time].
 
-    sofa_scores = co.compute_sofa_scores(
-        wide_df=co.wide_df,
-        id_name="hospitalization_id",
-        fill_na_scores_with_zero=True,
-        remove_outliers=True,
-        create_new_wide_df=False,
-    )
-    sofa_scores = (sofa_scores[["hospitalization_id", "sofa_total"]]
-                   .rename(columns={"hospitalization_id": "stay_id", "sofa_total": "sofa"}))
-    grid = grid.merge(sofa_scores, on="stay_id", how="left")
-    grid["sofa"] = grid["sofa"].fillna(0.0)
+    One clifpy window per stay-hour; clifpy reads the CLIF files and converts doses itself.
+    Windows with no SOFA data come back without a row and stay missing (NaN), not 0.
+    """
+    win = pd.DataFrame({
+        "hospitalization_id": grid["stay_id"].astype(str),
+        "window_id":          np.arange(len(grid)),
+        # clifpy keeps start <= t <= end; +1 us opens the window on the left
+        "start_dttm": grid["end_time"] - pd.Timedelta(hours=SOFA_WINDOW_HOURS) + pd.Timedelta(microseconds=1),
+        "end_dttm":   grid["end_time"],
+    })
+    stays = win["hospitalization_id"].unique()
+    # Grid times are naive UTC; timezone="UTC" makes clifpy read them (and any naive CLIF times) as UTC, as 01 does
+    sofa = pd.concat([
+        compute_sofa_polars(
+            str(CLIF_DIR), pl.from_pandas(win[win["hospitalization_id"].isin(stays[i:i + SOFA_CHUNK_STAYS])]),
+            id_name="window_id", timezone="UTC",
+        ).select("window_id", "sofa_total").to_pandas()
+        for i in range(0, len(stays), SOFA_CHUNK_STAYS)
+    ])
+    grid["sofa"] = sofa.set_index("window_id")["sofa_total"].reindex(win["window_id"]).to_numpy()
+    print(f"  {int(grid['sofa'].isna().sum()):,} of {len(grid):,} patient-hours have no SOFA data "
+          f"in their {SOFA_WINDOW_HOURS} h window (left missing)")
     return grid
 
 
@@ -2279,8 +2212,8 @@ def build_features(cohort: pd.DataFrame, co: ClifOrchestrator, clif_dir: Path) -
     plog.checkpoint("Adding MAR action group (NE/vasopressin, last per hour)")
     grid = add_mar_actions(grid, clif_dir)
 
-    plog.checkpoint("Adding SOFA via clifpy (per patient, broadcast to all hours)")
-    grid = add_hourly_sofa(grid, co)
+    plog.checkpoint(f"Adding hourly SOFA via clifpy (worst in the {SOFA_WINDOW_HOURS} h ending each hour)")
+    grid = add_hourly_sofa(grid)
 
     plog.checkpoint("Adding fluids (mL/hr x overlap hours from fluids_electrolytes meds)")
     grid = add_fluids(grid, clif_dir, cohort)
@@ -2340,6 +2273,7 @@ _COHORT_COLS = [
 def main():
     PATIENT_LEVEL_DIR.mkdir(parents=True, exist_ok=True)
 
+    plog.install_crash_reporter()
     plog.banner(
         f"01_clif_extract.py - {SITE_NAME}",
         site=SITE_NAME, clif_dir=CLIF_DIR, output=PATIENT_LEVEL_DIR,
@@ -2348,17 +2282,16 @@ def main():
     )
     # CLIF tables this script reads directly (clifpy reads more of its own). Checking them
     # here turns "KeyError 40 minutes into the extract" into a one-line answer at second zero.
-    # REQUIRED = read without an exists() guard, so the extract cannot proceed without it.
+    # REQUIRED = read without an exists() guard, here or by clifpy (compute_ase reads
+    # hospital_diagnosis, SOFA reads patient_assessments), so the extract cannot proceed without it.
     # OPTIONAL = already guarded in the reader, which degrades to blank columns per site.
     _REQUIRED_TABLES = (
         "hospitalization", "adt", "patient", "vitals", "labs",
         "medication_admin_continuous", "medication_admin_intermittent",
-        "microbiology_culture", "crrt_therapy",
+        "microbiology_culture", "crrt_therapy", "respiratory_support",
+        "patient_assessments", "hospital_diagnosis",
     )
     _OPTIONAL_TABLES = (
-        "patient_assessments",   # GCS
-        "respiratory_support",   # device_category / FiO2
-        "hospital_diagnosis",    # CCI + comorbidities
         "patient_procedures",    # CVC placement
     )
     _missing = plog.require_inputs(**{
@@ -2387,8 +2320,8 @@ def main():
     print("PHASE A: COHORT IDENTIFICATION")
     print("=" * 60)
     plog.configure("01-A", total=14)
-    (cohort_s3, cohort_rhee_clifpy,
-     filter_s3, filter_rhee_clifpy) = build_cohort(CLIF_DIR, co)
+    (cohort_s3, cohort_rhee, cohort_rhee_clifpy,
+     filter_s3, filter_rhee, filter_rhee_clifpy) = build_cohort(CLIF_DIR)
 
     print(f"\nSepsis-3 cohort:    {len(cohort_s3):,} patients  "
           f"(mortality {cohort_s3['hospital_death'].mean():.1%})")
@@ -2406,6 +2339,11 @@ def main():
                     .reset_index(drop=True))
 
     features, meds_converted = build_features(union_cohort, co, CLIF_DIR)
+
+    # Table 1 "SOFA at NE start" = the hour-0 SOFA from the hourly grid
+    sofa_h0 = features.loc[features["time_hour"] == 0].set_index("stay_id")["sofa"]
+    for _c in (cohort_s3, cohort_rhee, cohort_rhee_clifpy):
+        _c["sepsis_onset_sofa"] = _c["stay_id"].map(sofa_h0)
 
     # Verify the invariant NE > 0 at t=0 (t=0 IS the first NE administration) and
     # attribute any violation to its cause.  Affected patients are NOT excluded —
