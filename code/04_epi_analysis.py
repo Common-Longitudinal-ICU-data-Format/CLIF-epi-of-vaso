@@ -5,7 +5,7 @@
 Epidemiological characterization of vasopressin use in septic shock.
 
 Reads (PHI, local only):
-  output/patient_level_data_<SITE>/cohort_<cohort>.parquet   (sepsis3 or rhee)
+  output/patient_level_data_<SITE>/cohort_<cohort>.parquet   (sepsis3 or rhee_clifpy)
   output/patient_level_data_<SITE>/features.parquet          (union; filtered to cohort here)
 
 Writes (site-specific, aggregate-only data leaves the site):
@@ -37,8 +37,8 @@ Analyses, in the order they run (each one is a checkpoint in the console log):
 Then one final block writes the 15 federated-safe aggregate CSVs that 07/09/12 read.
 
 Usage:
-    uv run python code/04_epi_analysis.py                         # runs both sepsis3 and rhee
-    uv run python code/04_epi_analysis.py --cohort rhee
+    uv run python code/04_epi_analysis.py                         # runs both sepsis3 and rhee_clifpy
+    uv run python code/04_epi_analysis.py --cohort rhee_clifpy
     uv run python code/04_epi_analysis.py --cohort sepsis3 --site MIMIC
 """
 
@@ -89,8 +89,8 @@ _ap = argparse.ArgumentParser(add_help=False)
 _ap.add_argument("--site",   default=None,
                  help="Override SITE_NAME from config (e.g. MIMIC, UCMC)")
 _ap.add_argument("--cohort", default="both",
-                 choices=["sepsis3", "rhee", "rhee_clifpy", "both"],
-                 help="Which cohort to analyse; 'both' (default) runs all three")
+                 choices=["sepsis3", "rhee_clifpy", "both"],
+                 help="Which cohort to analyse; 'both' (default) runs sepsis3 and rhee_clifpy")
 _av.add_window_arg(_ap)
 _args, _passthrough_args = _ap.parse_known_args()
 
@@ -112,7 +112,7 @@ if _args.cohort == "both":
         print(f"\n[04_epi_analysis] {len(_failed)} cohort(s) FAILED: {', '.join(_failed)}")
 
     # Combined KM: ever-vaso vs never-vaso for both cohorts on one plot
-    print("\n[04_epi_analysis] Combined KM: ever-vaso vs never-vaso, sepsis3 vs rhee...")
+    print("\n[04_epi_analysis] Combined KM: ever-vaso vs never-vaso, sepsis3 vs rhee_clifpy...")
     import importlib.util as _ilu
     _cfg_path = BASE_DIR / "config" / "config.py"
     _spec = _ilu.spec_from_file_location("clif_site_config", _cfg_path)
@@ -121,7 +121,7 @@ if _args.cohort == "both":
     _site_name = _args.site if _args.site else getattr(_cfg_mod, "SITE_NAME", "UCMC")
     _out_root  = Path(getattr(_cfg_mod, "OUTPUT_ROOT", "."))
     _pl_dir    = _out_root / "output" / f"patient_level_data_{_site_name}"
-    # The combined KM sits above the cohort level (it overlays all three cohorts), so it
+    # The combined KM sits above the cohort level (it overlays both cohorts), so it
     # gets the window tag in its folder name rather than a cohort directory of its own.
     _cc_dir    = (_out_root / "output" / f"upload_to_box_{_site_name}"
                   / f"plots{_av.file_suffix(_args.window)}")
@@ -135,20 +135,16 @@ if _args.cohort == "both":
 
     _feat_both = _pd_km.read_parquet(_pl_dir / "features.parquet")
 
-    # solid = ever-vaso, dashed = never-vaso; red = sepsis3, blue = rhee, green = rhee_clifpy
+    # solid = ever-vaso, dashed = never-vaso; red = sepsis3, green = rhee_clifpy
     _KM_STYLE = {
         ("sepsis3",    1): ("#e15759", "-"),
         ("sepsis3",    0): ("#f28e2b", "--"),
-        ("rhee",       1): ("#4e79a7", "-"),
-        ("rhee",       0): ("#76b7b2", "--"),
         ("rhee_clifpy", 1): ("#59a14f", "-"),
         ("rhee_clifpy", 0): ("#8cd17d", "--"),
     }
     _KM_LABEL = {
         ("sepsis3",    1): "Sepsis-3 ever-vaso",
         ("sepsis3",    0): "Sepsis-3 never-vaso",
-        ("rhee",       1): "Rhee ever-vaso",
-        ("rhee",       0): "Rhee never-vaso",
         ("rhee_clifpy", 1): "Rhee-clifpy ever-vaso",
         ("rhee_clifpy", 0): "Rhee-clifpy never-vaso",
     }
@@ -156,7 +152,7 @@ if _args.cohort == "both":
     _fig_km, _ax_km = _plt_km.subplots(figsize=(10, 6))
     _lr_data = {}
 
-    for _cn in ("sepsis3", "rhee", "rhee_clifpy"):
+    for _cn in ("sepsis3", "rhee_clifpy"):
         _cfile = _pl_dir / f"cohort_{_cn}.parquet"
         if not _cfile.exists():
             print(f"  Skipping {_cn}: {_cfile} not found")
@@ -192,7 +188,7 @@ if _args.cohort == "both":
                                     _sub["death_in_window"].values)
 
     _annots = []
-    for _cn in ("sepsis3", "rhee", "rhee_clifpy"):
+    for _cn in ("sepsis3", "rhee_clifpy"):
         if (_cn, 1) in _lr_data and (_cn, 0) in _lr_data:
             _t1, _e1 = _lr_data[(_cn, 1)]
             _t0, _e0 = _lr_data[(_cn, 0)]
@@ -210,7 +206,7 @@ if _args.cohort == "both":
     _ax_km.set_ylabel("Survival probability", fontsize=12)
     _ax_km.set_title(
         f"{_site_name}: KM survival — ever vs never vasopressin\n"
-        "Sepsis-3 (red/orange) vs Rhee (blue/teal)  |  solid = ever-vaso, dashed = never-vaso",
+        "Sepsis-3 (red/orange) vs Rhee-clifpy (green)  |  solid = ever-vaso, dashed = never-vaso",
         fontsize=12,
     )
     _ax_km.set_xlim(0)

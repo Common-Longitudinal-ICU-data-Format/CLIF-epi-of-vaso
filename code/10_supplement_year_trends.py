@@ -30,7 +30,7 @@ Writes (output/cross_site_plots/<cohort>/):
 
 Usage:
     uv run python code/10_supplement_year_trends.py
-    uv run python code/10_supplement_year_trends.py --cohort rhee
+    uv run python code/10_supplement_year_trends.py --cohort rhee_clifpy
     uv run python code/10_supplement_year_trends.py --version with_mimic
 """
 
@@ -54,7 +54,7 @@ import year_window as _yw                      # noqa: E402  (needs the path ins
 
 _ap = argparse.ArgumentParser()
 _ap.add_argument("--cohort", default="both",
-                 choices=["sepsis3", "rhee", "rhee_clifpy", "both"])
+                 choices=["sepsis3", "rhee_clifpy", "both"])
 _ap.add_argument("--version", default="both", choices=["clif", "with_mimic", "both"],
                  help="clif = CLIF sites only; with_mimic = also show the MIMIC sites; "
                       "both (default) writes each")
@@ -66,7 +66,7 @@ DATA_ROOT = BASE_DIR / "output"
 # This step deliberately has no --window: it is the all-years supplement, and it reads the
 # secular_trend_by_year.csv that the main-window 02 run owns (that file already spans every
 # year). COHORT / OUT_DIR are rebound per cohort by _set_cohort, so --cohort both can run
-# all three cohorts in one process the way 05 rebinds its model arm.
+# both cohorts in one process the way 05 rebinds its model arm.
 COHORT: str = ""
 OUT_DIR: Path = DATA_ROOT / "cross_site_plots"
 
@@ -365,7 +365,7 @@ def run_cohort() -> bool:
 
 
 def main() -> None:
-    cohorts = (["sepsis3", "rhee", "rhee_clifpy"] if _args.cohort == "both"
+    cohorts = (["sepsis3", "rhee_clifpy"] if _args.cohort == "both"
                else [_args.cohort])
     done = []
     for c in cohorts:

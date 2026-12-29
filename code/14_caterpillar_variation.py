@@ -108,7 +108,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import analysis_variants as _av                  # noqa: E402  (needs the path insert above)
 
 _ap = argparse.ArgumentParser(description=__doc__.split("\n")[2])
-_ap.add_argument("--cohort", default="both", choices=["sepsis3", "rhee", "rhee_clifpy", "both"])
+_ap.add_argument("--cohort", default="both", choices=["sepsis3", "rhee_clifpy", "both"])
 _ap.add_argument("--hours", type=int, default=4,
                  help="outcome window: P(vasopressin started within this many hours on NE). "
                       "Default 4, which is what the Seymour-style analysis asks for.")
@@ -523,7 +523,7 @@ def run_cohort(cohort: str, model: str) -> None:
 
 
 def main() -> None:
-    cohorts = (["sepsis3", "rhee", "rhee_clifpy"] if _args.cohort == "both" else [_args.cohort])
+    cohorts = (["sepsis3", "rhee_clifpy"] if _args.cohort == "both" else [_args.cohort])
     failed = []
     for model in _av.resolve_model_arms(_args.model):
         m05._set_model_arm(model)

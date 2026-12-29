@@ -22,8 +22,8 @@ The retired pre-split "MIMIC" folder is never used. Override the site list with 
 
 Usage:
     uv run python code/07_multisite_epi_plots.py                    # sepsis3, both versions
-    uv run python code/07_multisite_epi_plots.py --cohort rhee --version clif
-    uv run python code/07_multisite_epi_plots.py --cohort both      # sepsis3, rhee, rhee_clifpy
+    uv run python code/07_multisite_epi_plots.py --cohort rhee_clifpy --version clif
+    uv run python code/07_multisite_epi_plots.py --cohort both      # sepsis3, rhee_clifpy
     uv run python code/07_multisite_epi_plots.py --sites UCMC NU MIMIC-anchoryears
 """
 
@@ -39,7 +39,7 @@ sys.stdout.reconfigure(encoding="utf-8")
 
 _ap = argparse.ArgumentParser(add_help=True)
 _ap.add_argument("--cohort", default="sepsis3",
-                 choices=["sepsis3", "rhee", "rhee_clifpy", "both"])
+                 choices=["sepsis3", "rhee_clifpy", "both"])
 _ap.add_argument("--version", default="both", choices=["clif", "mimic", "both"],
                  help="clif = CLIF sites only; mimic = CLIF (light grey) + MIMIC-all (grey) + "
                       "MIMIC-anchoryears (black); both (default) runs each")
@@ -51,7 +51,7 @@ _av.add_window_arg(_ap)
 _args = _ap.parse_args()
 
 if _args.cohort == "both" or _args.version == "both":
-    _cohorts  = ("sepsis3", "rhee", "rhee_clifpy") if _args.cohort == "both" else (_args.cohort,)
+    _cohorts  = ("sepsis3", "rhee_clifpy") if _args.cohort == "both" else (_args.cohort,)
     _versions = ("clif", "mimic") if _args.version == "both" else (_args.version,)
     for _c in _cohorts:
         for _v in _versions:
@@ -97,7 +97,7 @@ WINDOW   = _args.window
 # Window-tagged cohort directory: reads the matching <cohort>[_allyears] tree at each site
 # and writes into the matching cross-site folder, so the two windows never collide.
 COHORT_DIR = _av.cohort_dir_name(COHORT, WINDOW)
-_COHORT_LABELS = {"sepsis3": "Sepsis-3", "rhee": "Rhee", "rhee_clifpy": "Rhee (clifpy)"}
+_COHORT_LABELS = {"sepsis3": "Sepsis-3", "rhee_clifpy": "Rhee (clifpy)"}
 OUT_DIR  = BASE_DIR / "output" / "cross_site_plots" / COHORT_DIR  # the single cross-site plots folder
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
